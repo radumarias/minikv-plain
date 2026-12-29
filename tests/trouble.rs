@@ -130,7 +130,7 @@ fn power_failure_during_a_write() {
     let place = if before[..4096] == after[..4096] { 4096 } else { 0 };
     let mut mixed = 0;
     for cut in 0..=4096 {
-        if !(cut < 50 || cut > 4080 || cut % 512 == 0) {
+        if (50..=4080).contains(&cut) && cut % 512 != 0 {
             continue;
         }
         for front_is_new in [true, false] {
@@ -234,7 +234,7 @@ fn killed_while_it_loads() {
         expected.push("last\tx\n".into());
         kv.run(&["scan"]).is(0, expected.concat());
         done = next;
-        // Keep the numbers and the values in step: this key gets the value it would have had.
+        // This number went to `last`, so the key whose turn it was still has its older value.
         fs::write(kv.dir.join("skipped"), format!("{}{next}\n", skipped(&kv))).unwrap();
     }
 }

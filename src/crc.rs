@@ -30,12 +30,12 @@ const fn tables() -> [[u64; 256]; 8] {
 
 pub fn crc64(data: &[u8]) -> u64 {
     let mut crc = !0u64;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let x = (crc ^ u64::from_le_bytes(chunk.try_into().unwrap())).to_le_bytes();
+    let (chunks, rest) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let x = (crc ^ u64::from_le_bytes(*chunk)).to_le_bytes();
         crc = (0..8).fold(0, |sum, i| sum ^ TABLES[7 - i][x[i] as usize]);
     }
-    for &byte in chunks.remainder() {
+    for &byte in rest {
         crc = (crc >> 8) ^ TABLES[0][(crc as u8 ^ byte) as usize];
     }
     !crc
