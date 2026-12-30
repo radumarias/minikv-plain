@@ -1,6 +1,6 @@
 # How the program is used
 
-`minikv <dir> <command>` works on the store in the folder `<dir>`. A folder that isn't there is made by the first `put`, `del`, `load`, `batch` or `compact`.
+`minikv <dir> <command>` works on the store in the folder `<dir>`. A folder that isn't there is made by the first `put`, `del`, `load`, `batch` or `compact`, and by `node`.
 
 | Say this | What it does | What it prints | Exit code |
 |---|---|---|---|
@@ -22,3 +22,26 @@
 * Exit code 2: the command was typed wrong, or a line isn't one of these. Nothing of that command or line is carried out. Exit code 3: there is trouble with the store, such as a damaged file or a disk that fails.
 * Messages for people go to stderr, never to stdout.
 * It is one ordinary Rust program with only the standard library. `cargo build --release` in the top folder of the repo makes `target/release/minikv`. It runs on Linux.
+
+## On several computers
+
+`minikv <dir> node ID ADDR,ADDR,...` runs one node of a group and goes on until somebody stops it. Each node has a folder of its own. ADDR is `host:port`, the list is the same and in the same order on all of them, and ID is this node's place in it, counted from 0. The node listens on its own address, for the other nodes and for clients. Groups of 1 to 7 nodes work, and 3 or 5 are usual.
+
+A client opens a TCP connection to any node and sends lines that end with a line break. For each line it gets one line back, in the same order. The lines of one connection are carried out one after the other. It may send many lines without waiting, and keep the connection open.
+
+| Line | Answer |
+|---|---|
+| `put K V` | `ok N`, when the write is safe on the disks of more than half of the nodes |
+| `del K` | `ok N`, the same way. The key may be missing already |
+| `get K` | `value V`, or `none` if there is no such key |
+
+* **`retry`** can be the answer to each of them: this node can't say it right now, for example because another one has to do it or too few are there. A write that got `retry`, or no answer because the connection broke, may have happened or not. The client asks again, here or at another node.
+* A line that isn't one of these gets an answer that begins with `error`, and nothing is stored. The connection stays usable. K and V are as in a line for `load`, with the same limits. A line with a time (`ttl`) gets `error` on a node, for now.
+* **N** goes up with each write of the group. It may skip numbers.
+* All answers fit one order of all writes, the same for everybody: once a write was answered with `ok`, or a `get` has shown it, no later `get` on any node gives something older.
+* While more than half of the nodes run and reach each other, a client that keeps asking them all gets something else than `retry` within 10 seconds, also right after a node died. A node that comes back catches up without any help, also after `kill -9` or a power cut. One node whose folder was lost may start again with an empty one while all the others are there.
+* At least 50 clients can be connected to a node at once. What a client sends, or does not read, never ends a node or holds up the others for long.
+* Only the user's own computers reach the ports. There is no password.
+* The folder of a node belongs to the node. Commands that write there (`put`, `del`, `load`, `batch`, `compact`) end with exit code 3, also while it is stopped, and so does `node` on a folder that already holds an ordinary store. When the node is stopped, `get` and `scan` work on its folder and show what this node knows; the writes of the last seconds before the stop may be missing there. While it runs, they may work or end with exit code 3.
+* If the node's disk fails or its files are damaged, it ends with exit code 3 and a message.
+* The files of a node may grow for now. They needn't become small by themselves.
