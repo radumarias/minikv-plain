@@ -48,7 +48,7 @@ ok 7
 ## Keys that end by themselves
 
 * The time starts when the value is written. A new `put` replaces the value and the time: without `ttl` it stays for good. What the key had before never comes back.
-* The time goes by the clock of your computer, also while the computer is off. If you set the clock forward, keys end earlier. If you set it back, they stay longer, and one that has just ended can be there again until you run `compact`.
+* The time goes by the clock of your computer, also while the computer is off. If you set the clock forward, keys end earlier. If you set it back, they stay longer, and one that has just ended can be there again, unless the files were made small since.
 * `scan` shows what was there when it started, also if a key ends while it prints.
 * In a line for `load`, only ` ttl` and a number at the very end count as a time. So a value that itself ends like that can't be stored with `load` without a time. Use `put` as a command for it.
 * `put a ttl 5` in `load` has no value in front of ` ttl 5`, so it stores the text `ttl 5`, for good. An empty value with a time has two spaces: `put a  ttl 5`.
@@ -65,7 +65,9 @@ ok 7
 
 * For many changes use `load`. It brings the lines that are already there to the disk together, so it is much faster than one `put` for each.
 * `load` stops at the first wrong line with exit code 2 and says which one it was. The lines before it count. A last line without a line break counts too.
-* The files only grow until you run `compact`. While it runs, it needs room for the old and the new file.
+* The files stay small by themselves. When a write finds that they have more than twice the size of what is in the store, and 1 MB on top, it makes them small on the way. So 1 MB that you overwrite all day takes 3 MB at most, and 4 MB for a moment.
+* The write that does this takes longer than the others: hundredths of a second for a store of a few MB, about 1 to 2 seconds for 300 MB, and more for gigabytes. It needs room for the old and the new file. If there isn't enough, it just writes as usual, and the files get small another time.
+* `compact` still makes the files as small as they can be, whenever you want.
 * Each command reads the whole file. That takes hundredths of a second for 100,000 short values, and longer for gigabytes.
 * Keys and values can hold tabs and line breaks. `scan` prints them as they are, so its lines are only easy to take apart if yours don't.
 * `scan | head` ends `scan` with exit code 3, because it couldn't print everything. The store is fine.

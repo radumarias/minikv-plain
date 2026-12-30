@@ -376,12 +376,13 @@ fn many_at_the_same_time() {
 fn compact_makes_the_file_small_and_keeps_its_rights() {
     let kv = Kv::new();
     let value = "v".repeat(1000);
-    let lines: String = (0..1000).map(|i| format!("put key{} {value}\n", i % 10)).collect();
+    let lines: String = (0..800).map(|i| format!("put key{} {value}\n", i % 10)).collect();
     kv.load(lines + "del key3\n");
-    assert!(fs::metadata(kv.db()).unwrap().len() > 1_000_000);
+    // Not so much that it gets small without being asked.
+    assert!(fs::metadata(kv.db()).unwrap().len() > 800_000);
     fs::set_permissions(kv.db(), fs::Permissions::from_mode(0o600)).unwrap();
     let before = kv.run(&["scan"]).out;
-    kv.run(&["compact"]).is(0, "ok 1001\n");
+    kv.run(&["compact"]).is(0, "ok 801\n");
     let after = fs::metadata(kv.db()).unwrap();
     assert!(after.len() < 20_000);
     assert_eq!(after.permissions().mode() & 0o777, 0o600);

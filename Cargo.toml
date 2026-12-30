@@ -10,3 +10,7 @@ description = "A small program that keeps keys and values on disk"
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
+
+# The tests move many megabytes through the program, which takes minutes without this.
+[profile.dev]
+opt-level = 1
