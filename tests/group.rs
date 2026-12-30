@@ -987,6 +987,7 @@ fn the_folder_belongs_to_the_node() {
     // While it runs, these are refused, and they don't wait.
     group.run(0, &["get", "a"]).is(3, "");
     group.run(0, &["scan"]).is(3, "");
+    group.run(0, &["count"]).is(3, "");
     let copy = group.dir(0).with_file_name("copy");
     let copy = copy.to_str().unwrap().to_string();
     group.run(0, &["backup", &copy]).is(3, "");
@@ -1000,6 +1001,9 @@ fn the_folder_belongs_to_the_node() {
     group.run(0, &["get", "d"]).is(1, "");
     let all = "a\t1\nb\t2 3\ne\tx\n";
     group.run(0, &["scan"]).is(0, all);
+    group.run(0, &["count"]).is(0, "3\n");
+    group.run(0, &["count", "d"]).is(0, "0\n");
+    group.run(0, &["count", "e"]).is(0, "1\n");
     // A copy is an ordinary store, with the numbers of the group.
     group.run(0, &["backup", &copy]).is(0, "ok 6\n");
     let copied = |args: &[&str]| {

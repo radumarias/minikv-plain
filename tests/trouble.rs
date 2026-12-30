@@ -27,7 +27,7 @@ const USED: &str = "a\t3\nc\t4\nd\t6\n";
 fn refuses(kv: &Kv, what: &str) {
     let before = fs::read(kv.db()).ok();
     for args in [
-        &["scan"][..], &["get", "a"], &["put", "a", "9"], &["swap", "a", "3", "9"], &["swap", "a", "9", "3"],
+        &["scan"][..], &["count"], &["count", "a"], &["get", "a"], &["put", "a", "9"], &["swap", "a", "3", "9"], &["swap", "a", "9", "3"],
         &["compact"], &["load"], &["batch"],
     ] {
         let said = kv.run(args);
@@ -362,7 +362,7 @@ fn output_that_can_not_be_written() {
     let kv = used();
     // The second `swap` comes too late and has a `no` to say.
     let swap = &["swap", "a", "1", "2"][..];
-    for args in [&["scan"][..], &["get", "a"], &["put", "a", "1"], swap, swap] {
+    for args in [&["scan"][..], &["count"], &["get", "a"], &["put", "a", "1"], swap, swap] {
         let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         let done = command(&kv.dir, args).stdout(full).output().unwrap();
         assert_eq!(done.status.code(), Some(3), "{args:?}");

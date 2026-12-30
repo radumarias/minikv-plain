@@ -37,6 +37,39 @@ fn put_del_get_scan_compact() {
 }
 
 #[test]
+fn count_all_or_those_that_start_alike() {
+    let kv = Kv::new();
+    let count = |prefix: &[u8], n: u32| {
+        kv.run(&[b"count", prefix]).is(0, format!("{n}\n"));
+        if prefix.is_empty() {
+            kv.run(&["count"]).is(0, format!("{n}\n"));
+        }
+    };
+    count(b"", 0);
+    count(b"milk", 0);
+    assert!(!kv.dir.exists());
+    kv.load("put milk 2\nput milkshake 1\nput eggs 6\n");
+    count(b"", 3);
+    count(b"milk", 2);
+    count(b"milks", 1);
+    // Byte for byte, only from the start, and only in the keys.
+    for prefix in [&b"Milk"[..], b"ilk", b"milk ", b"milkshakes", b"2", b"mi*", &[b'm'; 2000]] {
+        count(prefix, 0);
+    }
+    // What was replaced counts once, and what is gone doesn't.
+    kv.load("put milk 3\ndel eggs\ndel never\nput milk2 x ttl 1\nput milk3 x\nput milk3 y ttl 1\nput milk4 x ttl 5000\n");
+    kv.run(&[&b"put"[..], b"\xff\xfe\n", b"x"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    for _ in 0..2 {
+        count(b"", 4);
+        count(b"milk", 3);
+        count(b"\xff", 1);
+        count(b"\xfe", 0);
+        assert_eq!(kv.run(&["compact"]).code, 0);
+    }
+}
+
+#[test]
 fn a_folder_that_is_not_there() {
     let kv = Kv::new();
     kv.run(&["get", "a"]).is(1, "");
@@ -90,6 +123,7 @@ fn wrong_commands_do_nothing() {
         &["get", &long],
         &["scan", "a"],
         &["compact", "a"],
+        &["count", "a", "b"],
         &["repair", "a"],
         &["backup"],
         &["backup", ""],
@@ -580,5 +614,8 @@ proptest! {
         single.run(&["scan"]).is(0, &all);
         loaded.run(&["scan"]).is(0, &all);
         batched.run(&["scan"]).is(0, &all);
+        single.run(&["count"]).is(0, format!("{}\n", map.len()));
+        let alike = map.keys().filter(|key| key.starts_with(b"a")).count();
+        single.run(&["count", "a"]).is(0, format!("{alike}\n"));
     }
 }

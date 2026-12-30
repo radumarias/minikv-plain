@@ -14,9 +14,13 @@ ok 4
 $ minikv shop scan
 bread	1
 tea	green tea
+$ minikv shop count
+2
 $ minikv shop compact
 ok 4
 ```
+
+`count` also tells how many keys start alike: `minikv shop count user:` counts `user:7` and `user:anna`.
 
 A value that is only good for a while, like a login, can end by itself. This one is gone after half an hour, as if it had never been there:
 
@@ -157,7 +161,7 @@ value 2
 * **To use a new version**, stop, replace and start one computer after the other. Send lines with `ttl` or `swap` only when all have it. An earlier version can't read the folder of a node any more once a key with a time is in it.
 * **`load`, `batch` and `compact`** don't work on a node for now. For many changes, send many lines without waiting for each answer.
 * **The folder keeps every write that was ever made**, so it grows. Starting a node takes about 2 seconds for each GB in it, and each write needs up to 100 bytes of memory for good, besides the keys.
-* **The folder belongs to its node.** When the node is stopped, `minikv shop get milk` and `scan` show what it knew, and `backup` makes an ordinary store of it. The last second may be missing there, and whether a key has ended goes by the clock of this computer. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers. Keys with a time stay for good that way.
+* **The folder belongs to its node.** When the node is stopped, `minikv shop get milk`, `scan` and `count` show what it knew, and `backup` makes an ordinary store of it. The last second may be missing there, and whether a key has ended goes by the clock of this computer. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers. Keys with a time stay for good that way.
 * **The number and the size of the list are fixed** with the first start. The addresses can change, but have to be the same everywhere again.
 * **There is no password and nothing is encrypted.** Use it only in a network of your own, and open the port to nobody else. If a name in the list means `127.0.0.1` on the computer itself, as on some systems, the others can't reach it. Then use numbers.
 * A node runs until you stop it, for example with Ctrl-C, and you can do that at any time. Messages go to stderr. If its disk fails or its file is damaged, it ends with exit code 3.
@@ -170,6 +174,7 @@ value 2
 * The write that does this takes longer than the others: hundredths of a second for a store of a few MB, about 1 to 2 seconds for 300 MB, and more for gigabytes. It needs room for the old and the new file. If there isn't enough, it just writes as usual, and the files get small another time.
 * `compact` still makes the files as small as they can be, whenever you want.
 * Each command reads the whole file. That takes hundredths of a second for 100,000 short values, and longer for gigabytes.
+* `count` looks at the bytes of the keys, so capital letters count and `*` is only a star. If no key fits, it prints `0`, with exit code 0.
 * Keys and values can hold tabs and line breaks. `scan` prints them as they are, so its lines are only easy to take apart if yours don't.
 * `scan | head` ends `scan` with exit code 3, because it couldn't print everything. The store is fine.
 * Stores from earlier versions go on as they are. But once a store has a key with a time, or a batch was made in it, an earlier version says that it is damaged, so don't mix them.
