@@ -242,7 +242,8 @@ fn wrong_lines_change_nothing_and_the_connection_goes_on() {
         "", " ", "put", "put a", "put  b", "del", "del ", "del a b", "get", "get ", "get a b", "Get a",
         "swap", "swap a", "swap a 1", "swap  1 2", "swap a1 ", "Swap a 1 2",
         &format!("swap {long_key} 1 2"), &format!("swap a {long_value} 2"), &format!("swap a 1 {long_value}"),
-        "compact", "scan", "batch", "put a 2 ttl 5", "put a 2 ttl 0", "put a 2 ttl 99999999999999999999",
+        "compact", "scan", "batch", "put a 2 ttl 0", "put a 2 ttl 1000000001",
+        "put a 2 ttl 99999999999999999999",
         " put a 2", &format!("put {long_key} 2"), &format!("get {long_key}"), &format!("del {long_key}"),
         &format!("put a {long_value}"), &format!("get {}", long_value.repeat(5)), "\0", "\0minikv node 2",
     ] {
@@ -315,6 +316,131 @@ fn swap_only_replaces_the_old_value() {
     assert_eq!(client.ask(&format!("swap big {}x {new}", &old[1..])), "no");
     assert_eq!(client.ask(&format!("swap big {old} {new}")), format!("ok {}", n + 2));
     assert!(client.ask("get big")[6..] == new);
+}
+
+fn all_get(group: &Group, key: &str, expected: &str) {
+    for i in 0..group.nodes.len() {
+        assert_eq!(group.ask(&[i], &format!("get {key}")), expected, "{key} at node {i}");
+    }
+}
+
+#[test]
+fn keys_end_on_all_nodes() {
+    let group = Group::running(3);
+    group.put(&[0], "lock", "0");
+    let (mut client, start) = (group.client(0), Instant::now());
+    // `ttl` means the same as in a line for `load`.
+    client.send("put a two words ttl 3\nput b x\nput b x ttl 3\nput c x ttl 3\nput c y\nput d ttl 3\n\
+        put e  ttl 3\nput f x ttl 0009\nput lock anna ttl 3\nput g x ttl 1000000000\nswap lock ben eve\n");
+    let first: u64 = client.line()[3..].parse().unwrap();
+    (1..10).for_each(|k| assert_eq!(client.line(), format!("ok {}", first + k)));
+    assert_eq!(client.line(), "no");
+    let forever = [("c", "value y"), ("d", "value ttl 3"), ("g", "value x")];
+    for (key, value) in [("a", "value two words"), ("b", "value x"), ("e", "value "), ("lock", "value anna")] {
+        all_get(&group, key, value);
+    }
+    assert_eq!(group.ask(&[1], "put h x ttl 3"), format!("ok {}", first + 10));
+    assert_eq!(group.ask(&[2], "swap h x y"), format!("ok {}", first + 11));
+    // Only a very slow machine is too late for this.
+    assert!(start.elapsed() < ms(2900));
+    sleep(ms(3000).saturating_sub(start.elapsed()));
+
+    // Whichever is asked first.
+    assert_eq!(group.ask(&[2], "swap lock anna bert"), "no");
+    assert_eq!(group.ask(&[1], "get a"), "none");
+    for key in ["a", "b", "e", "lock"] {
+        all_get(&group, key, "none");
+        assert_eq!(group.ask(&[0], &format!("swap {key}  z")), "no");
+    }
+    for (key, value) in forever {
+        all_get(&group, key, value);
+    }
+    // What came with `swap` has no time.
+    sleep(ms(3200).saturating_sub(start.elapsed()));
+    all_get(&group, "h", "value y");
+    // That a key ends is no write.
+    assert_eq!(group.put(&[0], "a", "new"), first + 12);
+    all_get(&group, "a", "value new");
+}
+
+/// The key ends when it should, also if nobody was there who could have noticed.
+#[test]
+fn keys_end_whoever_is_there() {
+    let group = Group::running(3);
+    let put = |line: &str| assert!(group.ask(&[0, 1, 2], line).starts_with("ok"));
+    put("put short x ttl 4");
+    let start = Instant::now();
+    put("put long x ttl 1800");
+    // Each of them is gone for a while, so the leader too.
+    for i in 0..3 {
+        group.kill(i);
+        let others = [(i + 1) % 3, (i + 2) % 3];
+        group.ask(&others, "get long");
+        let answer = group.ask(&others, "get short");
+        if start.elapsed() < ms(3500) {
+            assert_eq!(answer, "value x");
+        }
+        group.start(i);
+        all_get(&group, "long", "value x");
+    }
+    sleep(ms(4100).saturating_sub(start.elapsed()));
+    all_get(&group, "short", "none");
+
+    // All are gone while it ends.
+    put("put short y ttl 2");
+    (0..3).for_each(|i| group.kill(i));
+    sleep(ms(2100));
+    (0..3).for_each(|i| group.start(i));
+    all_get(&group, "short", "none");
+    all_get(&group, "long", "value x");
+    // The one who leads stands still while it ends, whoever that is.
+    for i in 0..3 {
+        put("put short z ttl 1");
+        group.signal(i, "-STOP");
+        sleep(ms(1100));
+        group.signal(i, "-CONT");
+        all_get(&group, "short", "none");
+    }
+}
+
+/// Everybody who sees that a key has ended is right for good, also for those who ask other nodes.
+#[test]
+fn what_has_ended_stays_so() {
+    let group = Group::running(3);
+    group.put(&[0, 1, 2], "a", "start");
+    for round in 0..3 {
+        let from = Instant::now();
+        assert!(group.ask(&[round], &format!("put a {round} ttl 1")).starts_with("ok"));
+        let carried_out = Instant::now();
+        // For each answer: when it was asked, when it came, and whether the key was still there.
+        let answers: Vec<(Instant, Instant, bool)> = std::thread::scope(|s| {
+            let clients: Vec<_> = (0..9)
+                .map(|t| {
+                    let mut client = group.client(t % 3);
+                    s.spawn(move || {
+                        let mut answers = Vec::new();
+                        while from.elapsed() < ms(1300) {
+                            let asked = Instant::now();
+                            let line = if t < 6 { "get a".into() } else { format!("swap a x{round} y") };
+                            let there = match &client.ask(&line)[..] {
+                                "none" => false,
+                                "retry" | "no" => continue,
+                                answer => { assert_eq!(answer, format!("value {round}")); true }
+                            };
+                            answers.push((asked, Instant::now(), there));
+                        }
+                        answers
+                    })
+                })
+                .collect();
+            clients.into_iter().flat_map(|client| client.join().unwrap()).collect()
+        });
+        let gone = answers.iter().filter(|answer| !answer.2).map(|answer| answer.1).min().unwrap();
+        let there = answers.iter().filter(|answer| answer.2).map(|answer| answer.0).max().unwrap();
+        assert!(there <= gone);
+        // All have the same clock here.
+        assert!(gone - from >= ms(1000) && there - carried_out <= ms(1000));
+    }
 }
 
 /// The other example of the user, again and again, and each time one of the nodes dies.
@@ -840,6 +966,8 @@ fn the_folder_belongs_to_the_node() {
     group.put(&[0], "a", "1");
     group.put(&[0], "c", "1");
     group.ask(&[0], "del c");
+    group.ask(&[0], "put d x ttl 1");
+    group.ask(&[0], "put e x ttl 1000");
     let writes = [
         &["put", "a", "9"][..], &["put", "a", "9", "ttl", "5"], &["swap", "a", "1", "9"], &["swap", "a", "2", "9"], &["del", "a"], &["load"], &["batch"],
         &["compact"],
@@ -855,12 +983,14 @@ fn the_folder_belongs_to_the_node() {
     // While it runs, these are refused, and they don't wait.
     group.run(0, &["get", "a"]).is(3, "");
     group.run(0, &["scan"]).is(3, "");
-    sleep(ms(1000));
+    sleep(ms(1100));
     group.kill(0);
     refused();
     group.run(0, &["get", "b"]).is(0, "2 3\n");
     group.run(0, &["get", "c"]).is(1, "");
-    group.run(0, &["scan"]).is(0, "a\t1\nb\t2 3\n");
+    // The clock of the computer says that this one has ended.
+    group.run(0, &["get", "d"]).is(1, "");
+    group.run(0, &["scan"]).is(0, "a\t1\nb\t2 3\ne\tx\n");
 
     // It is that of this node, and no other.
     let two = format!("127.0.0.1:{},127.0.0.1:{}", free_port(), free_port());
