@@ -54,7 +54,7 @@ The store can also run [on several computers](#on-several-computers) that all ho
 ## What you can count on
 
 * **`ok N` means it is on the disk.** It is printed after the disk has confirmed the write. If the program is killed or the power goes before that, the write may be there or not, but everything that got its `ok` is there.
-* **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either. There is no repair command, so keep a copy of what matters.
+* **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either, until you ask for [`repair`](#if-a-store-is-damaged). It can't bring everything back, so keep a copy of what matters.
 * **A `batch` is there as a whole or not at all**, whether it is refused, killed, or the power goes. Nobody sees half of it either, and keys with the same `ttl` in it end together.
 * **Several scripts can use one store at the same time.** Writes wait for each other for a moment. `scan` shows the store as it was when it started, and you can write to the store while you read its output. A `load` that waits for its next line holds up nobody.
 
@@ -89,6 +89,23 @@ The store can also run [on several computers](#on-several-computers) that all ho
 * It can't make a new key. If there is none, or it has ended, the answer is `no`. So give the key a first value with `put`.
 * The new value stays for good, even if the old one had a `ttl`.
 * `load` and `batch` don't take `swap` lines.
+
+## If a store is damaged
+
+```
+$ minikv shop get milk
+minikv: shop/minikv.db is damaged: the record at byte 8352 is not what was written
+$ minikv shop repair
+minikv: every write up to 6 is kept. The damaged file is now shop/minikv.db.damaged-1
+ok 6
+```
+
+* **Afterwards the store is exactly as it was right after write 6**, and the next one is number 7. Everything from the first write on that can't be read any more is gone from the store, also what is still good behind it, because it may build on what is lost. A `batch` is kept as a whole or not at all.
+* **Nothing is thrown away.** The damaged file stays in the folder as it is, under the name that the message says. Delete it when you don't need it any more. Until then it takes its room.
+* **Sometimes there is no way back**: exit code 3, and nothing is changed. When the files are made small, by `compact` or by themselves, the values that were replaced before are gone for good. If the damage is in what was left then, no earlier moment can be put together any more. The same if the file is gone or holds something else. Then you need your copy.
+* On a store without damage, `repair` changes nothing and prints the last number.
+* It can be stopped at any time and started again. It needs room for a second file.
+* It isn't for the folder of a node. A node gets everything from the others, see [there](#on-several-computers).
 
 ## On several computers
 

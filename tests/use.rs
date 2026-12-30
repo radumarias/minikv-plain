@@ -90,6 +90,7 @@ fn wrong_commands_do_nothing() {
         &["get", &long],
         &["scan", "a"],
         &["compact", "a"],
+        &["repair", "a"],
         &["load", "a"],
         &["batch", "a"],
         &["PUT", "a", "b"],

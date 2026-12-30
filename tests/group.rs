@@ -974,6 +974,7 @@ fn the_folder_belongs_to_the_node() {
     let writes = [
         &["put", "a", "9"][..], &["put", "a", "9", "ttl", "5"], &["swap", "a", "1", "9"], &["swap", "a", "2", "9"], &["del", "a"], &["load"], &["batch"],
         &["compact"],
+        &["repair"],
     ];
     let refused = || {
         for args in writes {
