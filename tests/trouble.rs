@@ -5,6 +5,7 @@ mod common;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use common::{command, Kv};
 
@@ -25,7 +26,7 @@ const USED: &str = "a\t3\nc\t4\nd\t6\n";
 #[track_caller]
 fn refuses(kv: &Kv, what: &str) {
     let before = fs::read(kv.db()).ok();
-    for args in [&["scan"][..], &["get", "a"], &["put", "a", "9"], &["compact"], &["load"]] {
+    for args in [&["scan"][..], &["get", "a"], &["put", "a", "9"], &["compact"], &["load"], &["batch"]] {
         let said = kv.run(args);
         assert_eq!(said.code, 3, "{what}, {args:?}");
         assert!(said.out.is_empty() && !said.err.is_empty(), "{what}, {args:?}");
@@ -105,11 +106,20 @@ fn a_file_that_is_gone_is_not_a_new_store() {
 
 /// What can be on the disk when the power goes during a write, played through state by state.
 #[test]
-fn power_failure_during_a_write() {
+fn power_failure_during_a_load() {
+    power_failure_during("load");
+}
+
+#[test]
+fn power_failure_during_a_batch() {
+    power_failure_during("batch");
+}
+
+fn power_failure_during(command: &str) {
     let kv = used();
     let before = fs::read(kv.db()).unwrap();
     let old = USED.to_string();
-    kv.load("put a new\nput e 8\n").is(0, "ok 7\nok 8\n");
+    assert_eq!(kv.run_with(&[command], b"put a new\nput e 8\n").code, 0);
     let after = fs::read(kv.db()).unwrap();
     let new = "a\tnew\nc\t4\nd\t6\ne\t8\n".to_string();
 
@@ -147,6 +157,63 @@ fn power_failure_during_a_write() {
         }
     }
     assert!(mixed > 50);
+}
+
+/// A batch was cut off, and then the head from before it got damaged too.
+#[test]
+fn half_a_batch_is_never_taken_for_done() {
+    let kv = used();
+    let before = fs::read(kv.db()).unwrap();
+    kv.batch("put a new\ndel c\nput e 8\n").is(0, "ok 9\n");
+    let after = fs::read(kv.db()).unwrap();
+    let newest = if before[16] > before[4096 + 16] { 0 } else { 4096 };
+    let mut refused = 0;
+    for len in before.len()..=after.len() {
+        let mut disk = [&before[..], &after[before.len()..len]].concat();
+        disk[newest..newest + 4096].fill(0);
+        fs::write(kv.db(), &disk).unwrap();
+        if len == before.len() {
+            kv.run(&["scan"]).is(0, USED);
+        } else if len == after.len() {
+            kv.run(&["scan"]).is(0, "a\tnew\nd\t6\ne\t8\n");
+        } else {
+            kv.run(&["scan"]).is(3, "");
+            refused += 1;
+        }
+    }
+    assert!(refused > 60);
+}
+
+#[test]
+fn killed_during_a_batch() {
+    let kv = Kv::new();
+    let value = "v".repeat(100);
+    let batch = |round: u32| -> String {
+        (0..1000).map(|i| format!("put k{i:03} {round} {value}\n")).collect()
+    };
+    kv.batch(batch(0)).is(0, "ok 1000\n");
+    let start = Instant::now();
+    kv.batch(batch(0)).is(0, "ok 2000\n");
+    let usual = start.elapsed();
+    let (mut now, mut n, mut stopped) = (0, 2000, 0);
+    for round in 1..=40 {
+        let mut child = kv.start(&["batch"]);
+        child.stdin.take().unwrap().write_all(batch(round).as_bytes()).unwrap();
+        std::thread::sleep(usual * round / 40);
+        let _ = child.kill();
+        let said = child.wait_with_output().unwrap().stdout;
+        let scan = String::from_utf8(kv.run(&["scan"]).out).unwrap();
+        let there: u32 = scan[5..].split(' ').next().unwrap().parse().unwrap();
+        let whole: String =
+            (0..1000).map(|i| format!("k{i:03}\t{there} {value}\n")).collect();
+        assert!(scan == whole, "round {round}: only a part is there");
+        assert!(there == round || (there == now && said.is_empty()), "round {round}");
+        n += if there == round { 1000 } else { 0 };
+        stopped += (there != round) as u32;
+        now = there;
+        kv.run(&["compact"]).is(0, format!("ok {n}\n"));
+    }
+    assert!(stopped > 0);
 }
 
 #[test]
@@ -273,6 +340,9 @@ fn a_full_disk() {
     };
     let big = format!("put e {}\n", "x".repeat(30_000));
     assert_eq!(limited(&["load"], &big), (Some(3), String::new()));
+    kv.run(&["scan"]).is(0, USED);
+    // The first line would have had enough room.
+    assert_eq!(limited(&["batch"], &format!("put a 9\n{big}")), (Some(3), String::new()));
     kv.run(&["scan"]).is(0, USED);
     kv.run(&["put", "e", "7"]).is(0, "ok 7\n");
     assert!(fs::metadata(kv.db()).unwrap().len() < before.len() as u64 + 100);

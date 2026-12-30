@@ -10,19 +10,22 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use store::{Trouble, Writer, MAX_KEY, MAX_VALUE};
+use store::{Change, Trouble, Writer, MAX_KEY, MAX_VALUE};
 
 const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> del K
        minikv <dir> get K
        minikv <dir> scan
        minikv <dir> compact
-       minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact";
+       minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact
+       minikv <dir> batch       reads such lines, without compact, and does all or nothing";
 
 /// The longest line that `load` can carry out.
 const MAX_LINE: usize = "put ".len() + MAX_KEY + 1 + MAX_VALUE + " ttl ".len() + 10;
 const MAX_SECONDS: u64 = 1_000_000_000;
 const READ_SIZE: usize = 1 << 18;
+/// The most bytes that `batch` takes. They are all kept in memory.
+const MAX_BATCH: usize = 100_000_000;
 
 enum Failure {
     /// Exit code 2.
@@ -77,16 +80,16 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
     match command[..] {
         [b"put", key, value] => {
             check_sizes(key, value).map_err(Failure::Typed)?;
-            write_one(dir, |writer| writer.put(key, value, None))?;
+            write(dir, &[Change { key, value: Some(value), seconds: None }])?;
         }
         [b"put", key, value, b"ttl", seconds] => {
             check_sizes(key, value).map_err(Failure::Typed)?;
-            let seconds = parse_seconds(seconds).map_err(Failure::Typed)?;
-            write_one(dir, |writer| writer.put(key, value, Some(seconds)))?;
+            let seconds = Some(parse_seconds(seconds).map_err(Failure::Typed)?);
+            write(dir, &[Change { key, value: Some(value), seconds }])?;
         }
         [b"del", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;
-            write_one(dir, |writer| writer.del(key))?;
+            write(dir, &[Change { key, value: None, seconds: None }])?;
         }
         [b"get", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;
@@ -111,6 +114,7 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
             print(format!("ok {seq}\n").as_bytes())?;
         }
         [b"load"] => load(dir)?,
+        [b"batch"] => batch(dir)?,
         _ => return Err(wrong()),
     }
     Ok(ExitCode::SUCCESS)
@@ -143,19 +147,15 @@ fn print(bytes: &[u8]) -> Result<(), Failure> {
     out.write_all(bytes).and_then(|()| out.flush()).map_err(output_failed)
 }
 
-fn write_one(
-    dir: &Path,
-    change: impl FnOnce(&mut Writer) -> Result<u64, Trouble>,
-) -> Result<(), Failure> {
+fn write(dir: &Path, changes: &[Change]) -> Result<(), Failure> {
     let mut writer = Writer::new(dir)?;
-    let seq = change(&mut writer)?;
+    let seq = writer.change(changes)?;
     writer.commit()?;
     print(format!("ok {seq}\n").as_bytes())
 }
 
 enum Line<'a> {
-    Put(&'a [u8], &'a [u8], Option<u64>),
-    Del(&'a [u8]),
+    Change(Change<'a>),
     Compact,
 }
 
@@ -182,15 +182,45 @@ fn parse(line: &[u8]) -> Result<Line<'_>, String> {
                 None => (rest, None),
             };
             check_sizes(key, value)?;
-            return Ok(Line::Put(key, value, seconds));
+            return Ok(Line::Change(Change { key, value: Some(value), seconds }));
         }
     } else if let Some(key) = line.strip_prefix(b"del ") {
         if !key.contains(&b' ') {
             check_sizes(key, b"")?;
-            return Ok(Line::Del(key));
+            return Ok(Line::Change(Change { key, value: None, seconds: None }));
         }
     }
     Err("this is not `put K V`, `put K V ttl SECONDS`, `del K` or `compact`".into())
+}
+
+/// Takes all lines before it does anything, so a wrong one, or an input that fails, changes nothing.
+fn batch(dir: &Path) -> Result<(), Failure> {
+    let mut text = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_BATCH as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| Failure::Store(format!("cannot read the input: {e}. Nothing was changed")))?;
+    if text.len() > MAX_BATCH {
+        let why = format!("the batch has more than {MAX_BATCH} bytes. Nothing was changed");
+        return Err(Failure::Typed(why));
+    }
+    let lines = text.strip_suffix(b"\n").unwrap_or(&text);
+    let mut changes = Vec::new();
+    if !text.is_empty() {
+        for (i, line) in lines.split(|&b| b == b'\n').enumerate() {
+            let why = match parse(line) {
+                Ok(Line::Change(change)) => {
+                    changes.push(change);
+                    continue;
+                }
+                Ok(Line::Compact) => "`compact` can't be part of a batch".into(),
+                Err(why) => why,
+            };
+            return Err(Failure::Typed(format!("line {}: {why}. Nothing was changed", i + 1)));
+        }
+    }
+    write(dir, &changes)
 }
 
 /// Lines that are there already go to the disk together. Before it reads on, and so maybe waits,
@@ -245,8 +275,7 @@ impl Loader {
     fn line(&mut self, line: &[u8]) -> Result<(), Failure> {
         self.lines += 1;
         let seq = match parse(line) {
-            Ok(Line::Put(key, value, seconds)) => self.writer.put(key, value, seconds)?,
-            Ok(Line::Del(key)) => self.writer.del(key)?,
+            Ok(Line::Change(change)) => self.writer.change(&[change])?,
             Ok(Line::Compact) => {
                 self.finish()?;
                 self.writer.compact()?

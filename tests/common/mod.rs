@@ -43,6 +43,10 @@ impl Kv {
         self.run_with(&["load"], input.as_ref())
     }
 
+    pub fn batch(&self, input: impl AsRef<[u8]>) -> Said {
+        self.run_with(&["batch"], input.as_ref())
+    }
+
     pub fn run_with<A: AsRef<[u8]>>(&self, args: &[A], input: &[u8]) -> Said {
         let mut child = self.start(args);
         let mut stdin = child.stdin.take().unwrap();

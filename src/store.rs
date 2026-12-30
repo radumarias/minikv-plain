@@ -9,6 +9,10 @@
 //! For a key that ends by itself, the highest bit of the value length is set, and the time when it
 //! ends stands before the key. Versions before this one take such a record for damage.
 //!
+//! Changes that belong together have one head, so usually all of them are there or none. To be sure
+//! of it when a head has to be made again from the log, all of their records but the last have the
+//! highest bit of the key length set. The log can't end after one of these.
+//!
 //! A write adds its records to the log and syncs them. Then it writes a head that says how far the
 //! log goes now, and syncs that. Only then it is reported as done. Heads take turns, so the one
 //! before is still whole if the power goes while the new one is written.
@@ -49,6 +53,7 @@ const LOG: u64 = 2 * HEAD as u64;
 const RECORD: usize = 22;
 const DELETED: u32 = u32::MAX;
 const ENDS: u32 = 1 << 31;
+const GOES_ON: u16 = 1 << 15;
 
 /// What is wrong with the store, in words for people.
 #[derive(Debug)]
@@ -162,14 +167,16 @@ struct Record<'a> {
     key: &'a [u8],
     /// None: the key was taken away.
     value: Option<Value<'a>>,
+    /// The next record belongs to this one. After `compact` this says nothing any more.
+    goes_on: bool,
     raw: &'a [u8],
 }
 
-fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<Value>) {
+fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<Value>, goes_on: bool) {
     let start = out.len();
     out.extend([0; 8]);
     out.extend(seq.to_le_bytes());
-    out.extend((key.len() as u16).to_le_bytes());
+    out.extend((key.len() as u16 | if goes_on { GOES_ON } else { 0 }).to_le_bytes());
     let ends = value.and_then(|v| v.ends);
     let flag = if ends.is_some() { ENDS } else { 0 };
     out.extend(value.map_or(DELETED, |v| v.bytes.len() as u32 | flag).to_le_bytes());
@@ -184,7 +191,7 @@ fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<Value>) 
 
 /// The length of the whole record, if its first bytes can be true.
 fn record_len(start: &[u8; RECORD]) -> Option<usize> {
-    let key = u16::from_le_bytes([start[16], start[17]]) as usize;
+    let key = (u16::from_le_bytes([start[16], start[17]]) & !GOES_ON) as usize;
     let (ends, value) = match u32::from_le_bytes(start[18..22].try_into().unwrap()) {
         DELETED => (0, 0),
         n if n & ENDS != 0 => (8, (n & !ENDS) as usize),
@@ -198,17 +205,18 @@ fn decode_record(raw: &[u8], at: u64) -> Option<Record<'_>> {
     if u64_at(raw, 0) != crc64(&raw[8..]) {
         return None;
     }
-    let key_len = u16::from_le_bytes([raw[16], raw[17]]) as usize;
+    let key_len = u16::from_le_bytes([raw[16], raw[17]]);
     let value_len = u32::from_le_bytes(raw[18..22].try_into().unwrap());
     let deleted = value_len == DELETED;
     let ends = (!deleted && value_len & ENDS != 0).then(|| Moment(u64_at(raw, RECORD)));
     let key_at = if ends.is_some() { RECORD + 8 } else { RECORD };
-    let (key, bytes) = raw[key_at..].split_at(key_len);
+    let (key, bytes) = raw[key_at..].split_at((key_len & !GOES_ON) as usize);
     Some(Record {
         at,
         seq: u64_at(raw, 8),
         key,
         value: (!deleted).then_some(Value { bytes, ends }),
+        goes_on: key_len & GOES_ON != 0,
         raw,
     })
 }
@@ -282,17 +290,18 @@ fn check(file: &File, path: &Path, mut visit: impl FnMut(Record) -> Result<()>) 
     if !rebuilt {
         return Ok(State { head, rebuilt });
     }
-    let mut seq = head.seq;
+    let (mut seq, mut goes_on) = (head.seq, false);
     let lost = |_| damaged(path, "one of its heads can't be read");
     replay(file, path, (head.end, len), head.seq, |record| {
         seq += 1;
         if record.seq != seq {
             return Err(Trouble(String::new()));
         }
+        goes_on = record.goes_on;
         visit(record)
     })
     .map_err(lost)?;
-    if seq == head.seq {
+    if seq == head.seq || goes_on {
         return Err(lost(Trouble(String::new())));
     }
     let head = Head { round: head.round + 1, seq, end: len };
@@ -452,6 +461,15 @@ impl Scan {
 
 // ---------------------------------------------------------------- writing
 
+/// A change to one key.
+pub struct Change<'a> {
+    pub key: &'a [u8],
+    /// None: the key is taken away.
+    pub value: Option<&'a [u8]>,
+    /// How long the key stays, if not for good.
+    pub seconds: Option<u64>,
+}
+
 /// Writes to the store. Between `begin` and `commit` or `compact` no one else can.
 pub struct Writer {
     dir: PathBuf,
@@ -564,24 +582,20 @@ impl Writer {
         Ok(())
     }
 
-    /// Notes a new value, and returns the number of this write. It is done when `commit` has
-    /// returned. The seconds start now, not before others have let go of the store.
-    pub fn put(&mut self, key: &[u8], bytes: &[u8], seconds: Option<u64>) -> Result<u64> {
+    /// Notes changes that belong together: all of them will be there, or none. Returns the number
+    /// of the last one. They are done when `commit` has returned. The seconds start now, not before
+    /// others have let go of the store, and for all of them at the same moment.
+    pub fn change(&mut self, changes: &[Change]) -> Result<u64> {
         self.begin()?;
-        let ends = seconds.map(|s| Moment::now().plus_seconds(s));
-        Ok(self.change(key, Some(Value { bytes, ends })))
-    }
-
-    /// Notes that a key is taken away, just like `put`.
-    pub fn del(&mut self, key: &[u8]) -> Result<u64> {
-        self.begin()?;
-        Ok(self.change(key, None))
-    }
-
-    fn change(&mut self, key: &[u8], value: Option<Value>) -> u64 {
-        self.seq += 1;
-        encode_record(&mut self.waiting, self.seq, key, value);
-        self.seq
+        let now = Moment::now();
+        for (i, change) in changes.iter().enumerate() {
+            self.seq += 1;
+            let ends = change.seconds.map(|s| now.plus_seconds(s));
+            let value = change.value.map(|bytes| Value { bytes, ends });
+            let goes_on = i + 1 < changes.len();
+            encode_record(&mut self.waiting, self.seq, change.key, value, goes_on);
+        }
+        Ok(self.seq)
     }
 
     /// Brings the changes safely to the disk, all together, and lets others use the store.
@@ -679,11 +693,14 @@ mod tests {
             (b"k", for_a_while(b"")),
             (b"kk", for_a_while(b"v v")),
         ] {
-            let mut raw = Vec::new();
-            encode_record(&mut raw, 7, key, value);
-            assert_eq!(record_len(raw[..RECORD].try_into().unwrap()), Some(raw.len()));
-            let record = decode_record(&raw, 0).unwrap();
-            assert_eq!((record.seq, record.key, record.value), (7, key, value));
+            for goes_on in [false, true] {
+                let mut raw = Vec::new();
+                encode_record(&mut raw, 7, key, value, goes_on);
+                assert_eq!(record_len(raw[..RECORD].try_into().unwrap()), Some(raw.len()));
+                let record = decode_record(&raw, 0).unwrap();
+                assert_eq!((record.seq, record.key, record.value), (7, key, value));
+                assert_eq!(record.goes_on, goes_on);
+            }
         }
     }
 

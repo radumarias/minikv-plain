@@ -86,6 +86,7 @@ fn wrong_commands_do_nothing() {
         &["scan", "a"],
         &["compact", "a"],
         &["load", "a"],
+        &["batch", "a"],
         &["PUT", "a", "b"],
     ];
     for args in wrong {
@@ -106,6 +107,89 @@ fn load_reads_values_with_spaces() {
         "ok 1\nok 2\nok 3\nok 3\nok 4\nok 5\n",
     );
     kv.run(&["scan"]).is(0, "a\tx\ty\r\nb\t\nc\tno line break\n");
+}
+
+#[test]
+fn batch_makes_all_changes_at_once() {
+    let kv = Kv::new();
+    kv.run(&["put", "old:7", "anna"]).is(0, "ok 1\n");
+    kv.batch("del old:7\nput new:7 anna\n").is(0, "ok 3\n");
+    kv.run(&["scan"]).is(0, "new:7\tanna\n");
+    // One after the other: the last word on a key counts. The last line break may be missing.
+    kv.batch("put a 1\nput b  x y \nput a 2\nput c 1\ndel c\nput d 4 ttl 5000\nput e ").is(0, "ok 10\n");
+    let all = "a\t2\nb\t x y \nd\t4\ne\t\nnew:7\tanna\n";
+    kv.run(&["scan"]).is(0, all);
+    kv.run(&["compact"]).is(0, "ok 10\n");
+    kv.run(&["scan"]).is(0, all);
+    kv.batch("").is(0, "ok 10\n");
+    kv.run(&["put", "a", "3"]).is(0, "ok 11\n");
+
+    let kv = Kv::new();
+    kv.batch("").is(0, "ok 0\n");
+    assert!(kv.dir.exists());
+}
+
+#[test]
+fn batch_with_a_wrong_line_does_nothing() {
+    let kv = Kv::new();
+    for wrong in ["", "put a", "compact", "del a b", "put a b ttl 0", "get a", "batch"] {
+        let said = kv.batch(format!("put a 1\n{wrong}\nput a 2\n"));
+        said.is(2, "");
+        assert!(said.err.contains("line 2"), "{}", said.err);
+        kv.batch(format!("put a 1\n{wrong}\n")).is(2, "");
+        assert!(!kv.dir.exists());
+    }
+    kv.batch("\n").is(2, "");
+    kv.run(&["put", "a", "0"]).is(0, "ok 1\n");
+    kv.batch("put a 1\nput b\n").is(2, "");
+    kv.run(&["scan"]).is(0, "a\t0\n");
+    kv.run(&["del", "a"]).is(0, "ok 2\n");
+}
+
+#[test]
+fn a_large_batch() {
+    let kv = Kv::new();
+    let lines: String = (0..1000).map(|i| format!("put key{i:03} {}\n", "v".repeat(988))).collect();
+    assert_eq!(lines.len(), 1_000_000);
+    kv.batch(lines).is(0, "ok 1000\n");
+    let big = format!("put big {}\n", "v".repeat(1_000_000));
+    kv.batch(big.repeat(3)).is(0, "ok 1003\n");
+    kv.batch("x".repeat(100_000_001)).is(2, "");
+    assert_eq!(kv.run(&["scan"]).out.iter().filter(|&&b| b == b'\n').count(), 1001);
+}
+
+#[test]
+fn a_waiting_batch_holds_up_nobody_and_shows_nothing() {
+    let kv = Kv::new();
+    let mut child = kv.start(&["batch"]);
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"put a batch\nput b batch\n").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    kv.run(&["scan"]).is(0, "");
+    kv.run(&["put", "a", "1"]).is(0, "ok 1\n");
+    drop(stdin);
+    assert_eq!(child.wait_with_output().unwrap().stdout, b"ok 3\n");
+    kv.run(&["scan"]).is(0, "a\tbatch\nb\tbatch\n");
+}
+
+#[test]
+fn nobody_finds_a_moved_customer_twice_or_not_at_all() {
+    let kv = Kv::new();
+    kv.run(&["put", "old:7", "anna"]).is(0, "ok 1\n");
+    std::thread::scope(|s| {
+        let mover = s.spawn(|| {
+            for _ in 0..40 {
+                assert_eq!(kv.batch("del old:7\nput new:7 anna\n").code, 0);
+                assert_eq!(kv.batch("del new:7\nput old:7 anna\n").code, 0);
+            }
+        });
+        while !mover.is_finished() {
+            let said = kv.run(&["scan"]);
+            assert_eq!(said.code, 0, "{}", said.err);
+            let out = String::from_utf8(said.out).unwrap();
+            assert!(["old:7\tanna\n", "new:7\tanna\n"].contains(&&out[..]), "{out:?}");
+        }
+    });
 }
 
 #[test]
@@ -346,12 +430,12 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 40, failure_persistence: None, ..Default::default() })]
 
-    /// The store says the same as a map in memory, command by command and with one `load`.
+    /// The store says the same as a map in memory, command by command, with one `load` and with one `batch`.
     #[test]
     fn it_does_what_a_map_does(ops in ops()) {
-        let (single, loaded) = (Kv::new(), Kv::new());
+        let (single, loaded, batched) = (Kv::new(), Kv::new(), Kv::new());
         let mut map = BTreeMap::new();
-        let (mut n, mut lines, mut oks) = (0, Vec::new(), String::new());
+        let (mut n, mut lines, mut oks, mut batch) = (0, Vec::new(), String::new(), Vec::new());
         for op in &ops {
             let args: Vec<&[u8]> = match op {
                 Op::Put(k, v, ends) => {
@@ -364,7 +448,9 @@ proptest! {
             };
             n += (args.len() > 1) as u64;
             oks += &format!("ok {n}\n");
-            lines.extend([args.join(&b' '), b"\n".to_vec()].concat());
+            let line = [args.join(&b' '), b"\n".to_vec()].concat();
+            if args.len() > 1 { batch.extend(&line); }
+            lines.extend(line);
             single.run(&args).is(0, format!("ok {n}\n"));
             let key = args.get(1).copied().unwrap_or(b"a");
             match map.get(&key.to_vec()) {
@@ -373,8 +459,10 @@ proptest! {
             }
         }
         loaded.load(lines).is(0, oks);
+        batched.batch(batch).is(0, format!("ok {n}\n"));
         let all: Vec<u8> = map.iter().flat_map(|(k, v)| [&k[..], b"\t", v, b"\n"].concat()).collect();
         single.run(&["scan"]).is(0, &all);
         loaded.run(&["scan"]).is(0, &all);
+        batched.run(&["scan"]).is(0, &all);
     }
 }
