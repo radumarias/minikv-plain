@@ -32,6 +32,17 @@ $ printf 'del old:7\nput new:7 anna\n' | minikv shop batch
 ok 7
 ```
 
+If several programs change the same key, `swap` keeps them from overwriting each other. It stores the new value only if the old one is still there:
+
+```
+$ minikv shop put seat free
+ok 8
+$ minikv shop swap seat free anna
+ok 9
+$ minikv shop swap seat free ben
+no
+```
+
 The store can also run [on several computers](#on-several-computers) that all hold the same.
 
 `shop` is the folder of the store. It is made by the first write. `INTERFACE.md` lists all commands, sizes and exit codes.
@@ -63,6 +74,22 @@ The store can also run [on several computers](#on-several-computers) that all ho
 * If the script that writes the lines stops early, `batch` can't know that more should have come. In bash, `set -o pipefail` doesn't help against that, so write the lines to a file first if the script can fail: `make-changes > lines && minikv shop batch < lines`.
 * A batch can have 100 MB. More is refused with exit code 2.
 
+## Only if nobody was faster
+
+* `swap K OLD NEW` compares and stores in one step, so nobody can come in between. If ten ask at the same moment, one hears `ok N`, and the others hear `no` with exit code 1.
+* To change a value that others change too, read it, work out the new one, and `swap`. After a `no`, start again:
+
+  ```
+  while old=$(minikv shop get count); do
+    minikv shop swap count "$old" $((old + 1)) && break
+    [ $? = 1 ] || break   # 1 is `no`. Anything else is trouble with the store
+  done
+  ```
+* It compares all bytes. Capital letters and spaces count.
+* It can't make a new key. If there is none, or it has ended, the answer is `no`. So give the key a first value with `put`.
+* The new value stays for good, even if the old one had a `ttl`.
+* `load` and `batch` don't take `swap` lines.
+
 ## On several computers
 
 Three computers that all hold the same go on when one of them breaks. Start one node on each, with the same list everywhere. The number is the place of this computer in the list, counted from 0:
@@ -88,6 +115,7 @@ value 2
 * **One that was away catches up by itself.** Just start it again.
 * **If a computer has lost its folder**, start it with the same command and an empty folder while all the others run. It gets everything from them. If one of the others is missing, it waits for that one, because it can't know what it had promised, and says so. Never lose the folders of two at a time, and never put back an old copy of a folder: both can make writes disappear that had their `ok`.
 * **A line without a line break at its end** isn't carried out, because the rest of it may have been lost on the way.
+* **`swap K OLD NEW` works on a node too**, and only one can win in the whole group, also if a computer breaks meanwhile. After a `retry` or a broken connection, you can't know whether your `swap` was made. If you ask again, a `no` can mean that you had won already. So use values that say who wrote them, and look with `get`. All nodes have to run a version that knows `swap`. Before that, the answer can be `retry`.
 * **`put K V ttl SECONDS`, `load`, `batch` and `compact`** don't work on a node for now. For many changes, send many lines without waiting for each answer.
 * **The folder keeps every write that was ever made**, so it grows. Starting a node takes about 2 seconds for each GB in it, and each write needs up to 100 bytes of memory for good, besides the keys.
 * **The folder belongs to its node.** When the node is stopped, `minikv shop get milk` and `scan` show what it knew. The last second may be missing there. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers.

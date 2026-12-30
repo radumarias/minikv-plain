@@ -79,6 +79,11 @@ fn wrong_commands_do_nothing() {
         &["put", "a", "b", "TTL", "5"],
         &["put", "a", "b", "ttl", "5", "c"],
         &["put", "", "b", "ttl", "5"],
+        &["swap"],
+        &["swap", "a", "b"],
+        &["swap", "", "b", "c"],
+        &["swap", &long, "b", "c"],
+        &["swap", "a", "b", "c", "ttl", "5"],
         &["del"],
         &["del", ""],
         &["get"],
@@ -373,6 +378,91 @@ fn many_at_the_same_time() {
 }
 
 #[test]
+fn swap_only_replaces_the_old_value() {
+    let kv = Kv::new();
+    // Neither a folder nor a store is made for a `no`.
+    kv.run(&["swap", "seat", "", "anna"]).is(1, "no\n");
+    assert!(!kv.dir.exists());
+    fs::create_dir(&kv.dir).unwrap();
+    kv.run(&["swap", "seat", "", "anna"]).is(1, "no\n");
+    assert_eq!(fs::read_dir(&kv.dir).unwrap().count(), 0);
+
+    kv.run(&["put", "seat", "free"]).is(0, "ok 1\n");
+    let before = fs::read(kv.db()).unwrap();
+    for (key, old) in [("seat", ""), ("seat", "fre"), ("seat", "free "), ("seat", "Free"), ("sea", "free")] {
+        kv.run(&["swap", key, old, "anna"]).is(1, "no\n");
+    }
+    assert_eq!(fs::read(kv.db()).unwrap()[8192..], before[8192..]);
+    kv.run(&["swap", "seat", "free", "anna b"]).is(0, "ok 2\n");
+    kv.run(&["swap", "seat", "free", "ben"]).is(1, "no\n");
+    kv.run(&["get", "seat"]).is(0, "anna b\n");
+    // To an empty value and back, and to the same one.
+    kv.run(&["swap", "seat", "anna b", ""]).is(0, "ok 3\n");
+    kv.run(&["swap", "seat", "", ""]).is(0, "ok 4\n");
+    kv.run(&["compact"]).is(0, "ok 4\n");
+    kv.run(&["swap", "seat", "", "x ttl 1"]).is(0, "ok 5\n");
+    kv.run(&["get", "seat"]).is(0, "x ttl 1\n");
+    kv.run(&["del", "seat"]).is(0, "ok 6\n");
+    kv.run(&["swap", "seat", "x ttl 1", "a"]).is(1, "no\n");
+    kv.run(&["swap", "seat", "", "a"]).is(1, "no\n");
+    kv.run(&["put", "seat", "b"]).is(0, "ok 7\n");
+    // They are commands, not lines.
+    for how in ["load", "batch"] {
+        kv.run_with(&[how], b"swap seat b c\n").is(2, "");
+    }
+    kv.run(&["scan"]).is(0, "seat\tb\n");
+}
+
+#[test]
+fn swap_and_keys_that_end() {
+    let kv = Kv::new();
+    let start = Instant::now();
+    kv.load("put a 1 ttl 2\nput b 1\nput b 2 ttl 2\n").is(0, "ok 1\nok 2\nok 3\n");
+    let said = kv.run(&["swap", "a", "1", "for good"]);
+    if start.elapsed() < Duration::from_secs(2) {
+        said.is(0, "ok 4\n");
+        std::thread::sleep(Duration::from_millis(2100));
+        kv.run(&["scan"]).is(0, "a\tfor good\n");
+    }
+    std::thread::sleep(Duration::from_millis(2100).saturating_sub(start.elapsed()));
+    for old in ["1", "2", ""] {
+        kv.run(&["swap", "b", old, "3"]).is(1, "no\n");
+    }
+}
+
+#[test]
+fn many_swap_at_the_same_time() {
+    let kv = Kv::new();
+    kv.run(&["put", "count", "0"]).is(0, "ok 1\n");
+    let refused: u64 = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let kv = &kv;
+                s.spawn(move || {
+                    let (mut done, mut refused) = (0, 0);
+                    while done < 10 {
+                        let old = String::from_utf8(kv.run(&["get", "count"]).out).unwrap();
+                        let old = old.trim();
+                        let new = (old.parse::<u64>().unwrap() + 1).to_string();
+                        let said = kv.run(&["swap", "count", old, &new]);
+                        match said.code {
+                            0 => done += 1,
+                            _ => { said.is(1, "no\n"); refused += 1 }
+                        }
+                    }
+                    refused
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    // None of them has overwritten what another had just written.
+    kv.run(&["get", "count"]).is(0, "80\n");
+    kv.run(&["put", "last", "x"]).is(0, "ok 82\n");
+    assert!(refused > 0);
+}
+
+#[test]
 fn compact_makes_the_file_small_and_keeps_its_rights() {
     let kv = Kv::new();
     let value = "v".repeat(1000);
@@ -413,6 +503,8 @@ enum Op {
     /// Whether it ends some time, but not during the test.
     Put(Vec<u8>, Vec<u8>, bool),
     Del(Vec<u8>),
+    /// Whether it says the right old value.
+    Swap(Vec<u8>, Vec<u8>, bool),
     Compact,
 }
 
@@ -421,7 +513,8 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
     let key = || prop::collection::vec(prop::sample::select(&b"ab\xff\x01\t"[..]), 1..3);
     let value = prop::collection::vec(prop::num::u8::ANY.prop_filter("", |&b| b != 0 && b != 10), 0..40);
     let op = prop_oneof![
-        6 => (key(), value, any::<bool>()).prop_map(|(k, v, ends)| Op::Put(k, v, ends)),
+        6 => (key(), value.clone(), any::<bool>()).prop_map(|(k, v, ends)| Op::Put(k, v, ends)),
+        3 => (key(), value, any::<bool>()).prop_map(|(k, v, right)| Op::Swap(k, v, right)),
         3 => key().prop_map(Op::Del),
         1 => Just(Op::Compact),
     ];
@@ -438,6 +531,23 @@ proptest! {
         let mut map = BTreeMap::new();
         let (mut n, mut lines, mut oks, mut batch) = (0, Vec::new(), String::new(), Vec::new());
         for op in &ops {
+            if let Op::Swap(k, v, right) = op {
+                let old = map.get(k).filter(|_| *right).map_or(v.clone(), |&old: &&Vec<u8>| old.clone());
+                let said = single.run(&[&b"swap"[..], k, &old, v]);
+                if map.get(k) != Some(&&old) {
+                    said.is(1, "no\n");
+                    continue;
+                }
+                n += 1;
+                said.is(0, format!("ok {n}\n"));
+                map.insert(k, v);
+                // The others can only do it with `put`.
+                let line = [b"put ", &k[..], b" ", v, b"\n"].concat();
+                oks += &format!("ok {n}\n");
+                lines.extend(&line);
+                batch.extend(&line);
+                continue;
+            }
             let args: Vec<&[u8]> = match op {
                 Op::Put(k, v, ends) => {
                     map.insert(k, v);
@@ -445,6 +555,7 @@ proptest! {
                     [&[&b"put"[..], k, v], time].concat()
                 }
                 Op::Del(k) => { map.remove(k); vec![b"del", k] }
+                Op::Swap(..) => unreachable!(),
                 Op::Compact => vec![b"compact"],
             };
             n += (args.len() > 1) as u64;

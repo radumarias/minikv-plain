@@ -26,7 +26,10 @@ const USED: &str = "a\t3\nc\t4\nd\t6\n";
 #[track_caller]
 fn refuses(kv: &Kv, what: &str) {
     let before = fs::read(kv.db()).ok();
-    for args in [&["scan"][..], &["get", "a"], &["put", "a", "9"], &["compact"], &["load"], &["batch"]] {
+    for args in [
+        &["scan"][..], &["get", "a"], &["put", "a", "9"], &["swap", "a", "3", "9"], &["swap", "a", "9", "3"],
+        &["compact"], &["load"], &["batch"],
+    ] {
         let said = kv.run(args);
         assert_eq!(said.code, 3, "{what}, {args:?}");
         assert!(said.out.is_empty() && !said.err.is_empty(), "{what}, {args:?}");
@@ -357,7 +360,9 @@ fn a_full_disk() {
 #[test]
 fn output_that_can_not_be_written() {
     let kv = used();
-    for args in [&["scan"][..], &["get", "a"], &["put", "a", "1"]] {
+    // The second `swap` comes too late and has a `no` to say.
+    let swap = &["swap", "a", "1", "2"][..];
+    for args in [&["scan"][..], &["get", "a"], &["put", "a", "1"], swap, swap] {
         let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         let done = command(&kv.dir, args).stdout(full).output().unwrap();
         assert_eq!(done.status.code(), Some(3), "{args:?}");

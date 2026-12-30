@@ -238,6 +238,8 @@ fn wrong_lines_change_nothing_and_the_connection_goes_on() {
     let (long_key, long_value) = ("k".repeat(1025), "v".repeat(1_000_001));
     for wrong in [
         "", " ", "put", "put a", "put  b", "del", "del ", "del a b", "get", "get ", "get a b", "Get a",
+        "swap", "swap a", "swap a 1", "swap  1 2", "swap a1 ", "Swap a 1 2",
+        &format!("swap {long_key} 1 2"), &format!("swap a {long_value} 2"), &format!("swap a 1 {long_value}"),
         "compact", "scan", "batch", "put a 2 ttl 5", "put a 2 ttl 0", "put a 2 ttl 99999999999999999999",
         " put a 2", &format!("put {long_key} 2"), &format!("get {long_key}"), &format!("del {long_key}"),
         &format!("put a {long_value}"), &format!("get {}", long_value.repeat(5)), "\0", "\0minikv node 2",
@@ -260,6 +262,189 @@ fn wrong_lines_change_nothing_and_the_connection_goes_on() {
     client.send([&b"put "[..], &key, b" ", &value, b"\nget ", &key, b"\n"].concat());
     assert_eq!(client.line(), "ok 3");
     assert!(client.try_line().unwrap() == [&b"value "[..], &value].concat());
+}
+
+#[test]
+fn swap_only_replaces_the_old_value() {
+    let group = Group::running(3);
+    let mut n = 0;
+    for i in 0..3 {
+        n = group.put(&[i], "a", "1").max(n);
+        let mut client = group.client(i);
+        let lines = [
+            ("swap a 2 3", None), ("swap a  3", None), ("swap b 1 3", None), ("swap b  3", None),
+            ("swap a 1 two words ttl 5", Some("two words ttl 5")), ("swap a two words", None),
+            ("swap a 1 3", None), ("put a 1", Some("1")), ("swap a 1 ", Some("")), ("swap a 1 2", None),
+            ("swap a  3", Some("3")), ("swap a 3  4", Some(" 4")), ("del a", None), ("swap a 3 4", None),
+        ];
+        let mut value = "value 1".to_string();
+        let mut expected = Vec::new();
+        for (line, new) in lines {
+            n += (new.is_some() || line == "del a") as u64;
+            match new {
+                Some(new) => { value = format!("value {new}"); expected.push(format!("ok {n}")) }
+                None if line == "del a" => { value = "none".into(); expected.push(format!("ok {n}")) }
+                None => expected.push("no".into()),
+            }
+            expected.push(value.clone());
+        }
+        for (k, (line, _)) in lines.iter().enumerate() {
+            assert_eq!(client.ask(line), expected[2 * k], "{line}");
+            assert_eq!(client.ask("get a"), expected[2 * k + 1], "{line}");
+        }
+        // The same all at once, and many in a row, which one leader decides together.
+        client.send("put a 1\nput a x\nswap a x 0\n");
+        client.send((0..1000).map(|i| format!("swap a {i} {}\nswap a {i} no\n", i + 1)).collect::<String>());
+        client.send("put a 5\nswap a 5 6\ndel a\nswap a 6 7\nget a\n");
+        (1..4).for_each(|k| assert_eq!(client.line(), format!("ok {}", n + k)));
+        for k in 0..1000 {
+            assert_eq!(client.line(), format!("ok {}", n + 4 + k));
+            assert_eq!(client.line(), "no");
+        }
+        n += 1006;
+        for expected in [format!("ok {}", n - 2), format!("ok {}", n - 1), format!("ok {n}"), "no".into(), "none".into()] {
+            assert_eq!(client.line(), expected);
+        }
+    }
+    // The largest ones.
+    let (old, new) = ("o".repeat(1_000_000), "n".repeat(1_000_000));
+    group.put(&[1], "big", &old);
+    let mut client = group.client(1);
+    assert_eq!(client.ask(&format!("swap big {}x {new}", &old[1..])), "no");
+    assert_eq!(client.ask(&format!("swap big {old} {new}")), format!("ok {}", n + 2));
+    assert!(client.ask("get big")[6..] == new);
+}
+
+/// The other example of the user, again and again, and each time one of the nodes dies.
+#[test]
+fn only_one_gets_the_seat() {
+    // Three groups side by side, because it takes a while until there is a new leader.
+    let taken: u32 = std::thread::scope(|s| {
+        let groups: Vec<_> = (0..3).map(|first| s.spawn(move || seats(first..first + 4))).collect();
+        groups.into_iter().map(|group| group.join().unwrap()).sum()
+    });
+    assert!(taken > 0);
+}
+
+/// Returns how often somebody heard that the seat is his.
+fn seats(rounds: std::ops::Range<usize>) -> u32 {
+    let group = Group::running(3);
+    let mut taken = 0;
+    for round in rounds {
+        group.put(&[0, 1, 2], "seat", "free");
+        let answers: Vec<(String, String)> = std::thread::scope(|s| {
+            let clients: Vec<_> = (0..10usize)
+                .map(|t| {
+                    let group = &group;
+                    s.spawn(move || {
+                        let line = format!("swap seat free {round}-{t}");
+                        let answer = group.try_client(t % 3).and_then(|mut c| c.try_ask(&line));
+                        (format!("{round}-{t}"), answer.unwrap_or("gone".into()))
+                    })
+                })
+                .collect();
+            sleep(Duration::from_micros(round as u64 % 5 * 700));
+            group.kill(round % 3);
+            clients.into_iter().map(|client| client.join().unwrap()).collect()
+        });
+        let mut others = [(round + 1) % 3, (round + 2) % 3];
+        others.rotate_left(round % 2);
+        let seat = group.ask(&others, "get seat");
+        let winners: Vec<_> = answers.iter().filter(|(_, answer)| answer.starts_with("ok ")).collect();
+        assert!(winners.len() <= 1, "{answers:?}");
+        for (name, _) in &winners {
+            assert_eq!(seat, format!("value {name}"), "{answers:?}");
+        }
+        taken += winners.len() as u32;
+        if winners.is_empty() {
+            // Whoever has it, if anybody, didn't hear `no`.
+            let unsure = |(name, answer): &(String, String)| answer != "no" && seat == format!("value {name}");
+            assert!(seat == "value free" || answers.iter().any(unsure), "{seat}: {answers:?}");
+        }
+        if answers.iter().any(|(_, answer)| answer == "no") {
+            assert_ne!(seat, "value free");
+        }
+        group.start(round % 3);
+        // So that the next one may die.
+        group.ask(&[round % 3], "get seat");
+    }
+    taken
+}
+
+/// Many count up the same number, while nodes are killed and stand still.
+#[test]
+fn nobody_overwrites_what_another_has_written() {
+    let group = Group::running(3);
+    group.put(&[0, 1, 2], "count", "start");
+    let stop = AtomicBool::new(false);
+    // The old and the new value of each `swap`, and the answer.
+    let swaps: Vec<(String, String, String)> = std::thread::scope(|s| {
+        let clients: Vec<_> = (0..12usize)
+            .map(|t| {
+                let (group, stop) = (&group, &stop);
+                s.spawn(move || {
+                    let (mut swaps, mut turn) = (Vec::new(), t);
+                    while !stop.load(Ordering::Relaxed) {
+                        turn += 1;
+                        let Ok(mut client) = group.try_client(turn % 3) else {
+                            sleep(ms(5));
+                            continue;
+                        };
+                        client.stream.set_read_timeout(Some(ms(1000))).unwrap();
+                        while let Ok(old) = client.try_ask("get count") {
+                            let Some(old) = old.strip_prefix("value ") else { break };
+                            let new = format!("{t}-{}", swaps.len());
+                            let answer = client.try_ask(&format!("swap count {old} {new}"));
+                            let answer = answer.unwrap_or("gone".into());
+                            let sure = answer == "no" || answer.starts_with("ok ");
+                            swaps.push((old.into(), new, answer));
+                            if !sure || stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        sleep(ms(5));
+                    }
+                    swaps
+                })
+            })
+            .collect();
+        for round in 0..5 {
+            sleep(ms(400));
+            let i = round * 2 % 3;
+            if round % 3 == 2 {
+                group.signal(i, "-STOP");
+                sleep(ms(1700));
+                group.signal(i, "-CONT");
+            } else {
+                group.kill(i);
+                sleep(ms(700));
+                group.start(i);
+            }
+        }
+        sleep(ms(500));
+        stop.store(true, Ordering::Relaxed);
+        clients.into_iter().flat_map(|client| client.join().unwrap()).collect()
+    });
+
+    // From the last value back to the first one: each has exactly one before it.
+    let by_new: HashMap<&str, &(String, String, String)> =
+        swaps.iter().map(|swap| (&swap.1[..], swap)).collect();
+    let last = group.ask(&[0, 1, 2], "get count");
+    let (mut value, mut made, mut before) = (&last[6..], 0, u64::MAX);
+    while value != "start" {
+        let (old, _, answer) = by_new[value];
+        assert_ne!(answer, "no");
+        if let Some(n) = answer.strip_prefix("ok ") {
+            let n = n.parse().unwrap();
+            assert!(n < before, "the numbers go up");
+            (made, before) = (made + 1, n);
+        }
+        value = old;
+    }
+    // And no `ok` is missing there.
+    let count = |what: &str| swaps.iter().filter(|swap| swap.2.starts_with(what)).count();
+    assert_eq!(made, count("ok "));
+    assert!(made > 100 && count("no") > 100, "{made} and {}", count("no"));
 }
 
 #[test]
@@ -654,7 +839,7 @@ fn the_folder_belongs_to_the_node() {
     group.put(&[0], "c", "1");
     group.ask(&[0], "del c");
     let writes = [
-        &["put", "a", "9"][..], &["put", "a", "9", "ttl", "5"], &["del", "a"], &["load"], &["batch"],
+        &["put", "a", "9"][..], &["put", "a", "9", "ttl", "5"], &["swap", "a", "1", "9"], &["swap", "a", "2", "9"], &["del", "a"], &["load"], &["batch"],
         &["compact"],
     ];
     let refused = || {
