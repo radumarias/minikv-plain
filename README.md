@@ -54,7 +54,7 @@ The store can also run [on several computers](#on-several-computers) that all ho
 ## What you can count on
 
 * **`ok N` means it is on the disk.** It is printed after the disk has confirmed the write. If the program is killed or the power goes before that, the write may be there or not, but everything that got its `ok` is there.
-* **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either, until you ask for [`repair`](#if-a-store-is-damaged). It can't bring everything back, so keep a copy of what matters.
+* **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either, until you ask for [`repair`](#if-a-store-is-damaged). It can't bring everything back, so keep a [copy](#a-copy-for-another-disk) of what matters.
 * **A `batch` is there as a whole or not at all**, whether it is refused, killed, or the power goes. Nobody sees half of it either, and keys with the same `ttl` in it end together.
 * **Several scripts can use one store at the same time.** Writes wait for each other for a moment. `scan` shows the store as it was when it started, and you can write to the store while you read its output. A `load` that waits for its next line holds up nobody.
 
@@ -89,6 +89,25 @@ The store can also run [on several computers](#on-several-computers) that all ho
 * It can't make a new key. If there is none, or it has ended, the answer is `no`. So give the key a first value with `put`.
 * The new value stays for good, even if the old one had a `ttl`.
 * `load` and `batch` don't take `swap` lines.
+
+## A copy for another disk
+
+```
+$ minikv shop backup /mnt/usb/monday
+ok 10
+$ minikv /mnt/usb/monday get milk
+2
+```
+
+* **The copy is a store of its own**, with everything that `shop` held at that moment, up to write 10. All commands work on it, and from then on the two have nothing to do with each other. Keys with a time end in both at the same moment.
+* **`ok` means that all of it is on the disk.** Still tell the system that you want to take the disk out, as always.
+* **There is never half a copy under that name.** While it is being made it is called `monday.part-1`. If the program is killed or the power goes, that folder can stay behind. It is of no use, and you can delete it. The next `backup` works all the same.
+* **Nothing is overwritten.** If there is already something called `monday`, even an empty folder, it is exit code 3. So take a new name each time: `minikv shop backup /mnt/usb/$(date +%F)`.
+* **The folder around it has to be there.** If `/mnt/usb` is missing, you get exit code 3 and not a copy on the wrong disk. But if it is there and just nothing is plugged in, nobody can tell.
+* Others can use the store meanwhile, and write to it. `shop` isn't changed.
+* From a damaged store there is no copy. Use [`repair`](#if-a-store-is-damaged) first.
+* The copy has the same access rights as the store, so nobody else can read it if they can't read that. It belongs to you. Some disks, like most USB sticks, don't know such rights.
+* To go back to a copy, move the old folder away and make a `backup` of the copy in its place: `mv shop shop.old && minikv /mnt/usb/monday backup shop`.
 
 ## If a store is damaged
 
@@ -138,7 +157,7 @@ value 2
 * **To use a new version**, stop, replace and start one computer after the other. Send lines with `ttl` or `swap` only when all have it. An earlier version can't read the folder of a node any more once a key with a time is in it.
 * **`load`, `batch` and `compact`** don't work on a node for now. For many changes, send many lines without waiting for each answer.
 * **The folder keeps every write that was ever made**, so it grows. Starting a node takes about 2 seconds for each GB in it, and each write needs up to 100 bytes of memory for good, besides the keys.
-* **The folder belongs to its node.** When the node is stopped, `minikv shop get milk` and `scan` show what it knew. The last second may be missing there, and whether a key has ended goes by the clock of this computer. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers. Keys with a time stay for good that way.
+* **The folder belongs to its node.** When the node is stopped, `minikv shop get milk` and `scan` show what it knew, and `backup` makes an ordinary store of it. The last second may be missing there, and whether a key has ended goes by the clock of this computer. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers. Keys with a time stay for good that way.
 * **The number and the size of the list are fixed** with the first start. The addresses can change, but have to be the same everywhere again.
 * **There is no password and nothing is encrypted.** Use it only in a network of your own, and open the port to nobody else. If a name in the list means `127.0.0.1` on the computer itself, as on some systems, the others can't reach it. Then use numbers.
 * A node runs until you stop it, for example with Ctrl-C, and you can do that at any time. Messages go to stderr. If its disk fails or its file is damaged, it ends with exit code 3.
@@ -154,6 +173,6 @@ value 2
 * Keys and values can hold tabs and line breaks. `scan` prints them as they are, so its lines are only easy to take apart if yours don't.
 * `scan | head` ends `scan` with exit code 3, because it couldn't print everything. The store is fine.
 * Stores from earlier versions go on as they are. But once a store has a key with a time, or a batch was made in it, an earlier version says that it is damaged, so don't mix them.
-* To make a copy, copy the whole folder while nothing writes to it. An old copy put back in place can't be told from the real one.
+* An old copy put back in place of the store can't be told from the real one.
 
 The store is `minikv.db`. The empty file `minikv.made` says that there has been one, so a lost `minikv.db` isn't taken for a new store. How the file is laid out stands at the top of `src/store.rs`. A node has `node.db` and `node.made` instead, see `src/journal.rs`. How the nodes agree stands at the top of `src/raft.rs`.

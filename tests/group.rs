@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -987,6 +987,10 @@ fn the_folder_belongs_to_the_node() {
     // While it runs, these are refused, and they don't wait.
     group.run(0, &["get", "a"]).is(3, "");
     group.run(0, &["scan"]).is(3, "");
+    let copy = group.dir(0).with_file_name("copy");
+    let copy = copy.to_str().unwrap().to_string();
+    group.run(0, &["backup", &copy]).is(3, "");
+    assert!(!Path::new(&copy).exists());
     sleep(ms(1100));
     group.kill(0);
     refused();
@@ -994,7 +998,20 @@ fn the_folder_belongs_to_the_node() {
     group.run(0, &["get", "c"]).is(1, "");
     // The clock of the computer says that this one has ended.
     group.run(0, &["get", "d"]).is(1, "");
-    group.run(0, &["scan"]).is(0, "a\t1\nb\t2 3\ne\tx\n");
+    let all = "a\t1\nb\t2 3\ne\tx\n";
+    group.run(0, &["scan"]).is(0, all);
+    // A copy is an ordinary store, with the numbers of the group.
+    group.run(0, &["backup", &copy]).is(0, "ok 6\n");
+    let copied = |args: &[&str]| {
+        let done = command(Path::new(&copy), args).output().unwrap();
+        assert!(done.status.success(), "{args:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    assert_eq!(copied(&["scan"]), all);
+    assert_eq!(copied(&["repair"]), "ok 6\n");
+    assert_eq!(copied(&["put", "a", "2", "ttl", "5000"]), "ok 7\n");
+    assert_eq!(copied(&["compact"]), "ok 7\n");
+    group.run(0, &["scan"]).is(0, all);
 
     // It is that of this node, and no other.
     let two = format!("127.0.0.1:{},127.0.0.1:{}", free_port(), free_port());
