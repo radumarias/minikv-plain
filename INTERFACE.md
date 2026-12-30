@@ -13,6 +13,8 @@
 | `minikv <dir> compact` | makes the files small: what was replaced or deleted takes no more room | `ok N` | 0 |
 | `minikv <dir> repair` | makes a damaged store work again, with as many of its writes as can be saved | `ok N`, the last write that it kept | 0 |
 | `minikv <dir> backup FOLDER` | makes FOLDER, a store of its own that holds what is in `<dir>` at one moment | `ok N`, the last write in the copy | 0 |
+| `minikv <dir> count` | | how many keys there are | 0 |
+| `minikv <dir> count PREFIX` | | how many keys start with PREFIX, byte for byte | 0 |
 | `minikv <dir> load` | reads lines from stdin and carries them out one after the other: `put K V`, `put K V ttl SECONDS`, `del K` or `compact` | for each line `ok N`, as soon as that line is done and before it waits for the next one | 0 |
 | `minikv <dir> batch` | reads lines from stdin, like those for `load` but without `compact`, and carries them out all at once, when stdin has ended: all of them or none | one line `ok N` | 0 |
 
@@ -51,6 +53,6 @@ A client opens a TCP connection to any node and sends lines that end with a line
 * The time of a key starts when its `put` is carried out. The clocks of the computers may differ by a few seconds, and a key may end that much too early or too late, also after nodes stood still. But the answers still fit one order: once any node has answered as if a key had ended, with `none` or with `no`, no running node gives its old value any more, whatever the clocks say and whichever nodes are restarted.
 * At least 50 clients can be connected to a node at once. What a client sends, or does not read, never ends a node or holds up the others for long.
 * Only the user's own computers reach the ports. There is no password.
-* The folder of a node belongs to the node. Commands that write there (`put`, `swap`, `del`, `load`, `batch`, `compact`, `repair`) end with exit code 3, also while it is stopped, and so does `node` on a folder that already holds an ordinary store. When the node is stopped, `get`, `scan` and `backup` work on its folder and go by what this node knows (a copy is an ordinary store); the writes of the last seconds before the stop may be missing there. While it runs, they may work or end with exit code 3.
+* The folder of a node belongs to the node. Commands that write there (`put`, `swap`, `del`, `load`, `batch`, `compact`, `repair`) end with exit code 3, also while it is stopped, and so does `node` on a folder that already holds an ordinary store. When the node is stopped, `get`, `scan`, `count` and `backup` work on its folder and go by what this node knows (a copy is an ordinary store); the writes of the last seconds before the stop may be missing there. While it runs, they may work or end with exit code 3.
 * If the node's disk fails or its files are damaged, it ends with exit code 3 and a message.
 * The files of a node may grow for now. They needn't become small by themselves.
