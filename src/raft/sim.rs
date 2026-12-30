@@ -63,6 +63,8 @@ struct Op {
     life: u64,
     /// Its writes, or none if it reads.
     writes: Vec<Vec<u8>>,
+    /// For `swap`s, the old value of each.
+    old: Vec<Vec<u8>>,
     /// Everybody could know that this many entries count when it began.
     seen: u64,
     began: u64,
@@ -88,6 +90,9 @@ struct Sim {
     /// The writes that got `retry`, and when.
     retried: HashMap<Vec<u8>, u64>,
     reads: u64,
+    /// The `swap`s that got `ok` and `no`.
+    won: u64,
+    refused: u64,
     calm: bool,
     /// This one lost its folder and hasn't caught up yet.
     lost: Option<usize>,
@@ -118,6 +123,8 @@ impl Sim {
             ok: Vec::new(),
             retried: HashMap::new(),
             reads: 0,
+            won: 0,
+            refused: 0,
             calm: false,
             lost: None,
             lost_count: 0,
@@ -204,6 +211,21 @@ impl Sim {
         loop {
             let node = &mut self.nodes[i];
             let Some(raft) = &mut node.raft else { return };
+            if raft.has_swaps() {
+                for record in raft.take_records() {
+                    keep(&mut node.entries, &record);
+                    node.disk.push(record);
+                }
+                let mut value = newest(&node.entries).map(<[u8]>::to_vec);
+                let decided = raft.decide_swaps(|swap| -> Result<bool, ()> {
+                    let fits = value.as_ref() == Some(&swap.old);
+                    if fits {
+                        value = Some(swap.data.clone());
+                    }
+                    Ok(fits)
+                });
+                decided.unwrap();
+            }
             raft.pump();
             let out = raft.take();
             if out.is_empty() {
@@ -321,12 +343,31 @@ impl Sim {
                 writes.push(format!("{id} {part}").into_bytes());
             }
         }
+        let mut old: Vec<Vec<u8>> = Vec::new();
+        if !writes.is_empty() && self.rng.one_in(2) {
+            // Mostly what the client can know as the newest value, and then what it has just written.
+            for part in 0..writes.len() {
+                old.push(match self.rng.below(5) {
+                    0 => b"something else".to_vec(),
+                    1..4 if part > 0 => writes[part - 1].clone(),
+                    _ => newest(&self.truth).unwrap_or_default().to_vec(),
+                });
+            }
+        }
         let life = self.nodes[i].life;
-        let op = Op { node: i, life, writes: writes.clone(), seen: self.seen, began: self.now };
+        let (seen, began) = (self.seen, self.now);
+        let op = Op { node: i, life, writes: writes.clone(), old: old.clone(), seen, began };
         self.clients[client] = Some(op);
         self.ops.insert(id, client);
         let raft = self.raft(i).unwrap();
-        if writes.is_empty() { raft.read(id) } else { raft.write(id, writes) }
+        if writes.is_empty() {
+            raft.read(id);
+        } else if old.is_empty() {
+            raft.write(id, writes);
+        } else {
+            let swaps = old.into_iter().zip(writes).map(|(old, data)| Swap { old, data });
+            raft.swap(id, swaps.collect());
+        }
         self.work(i);
     }
 
@@ -344,21 +385,27 @@ impl Sim {
                 self.reads += 1;
             }
             Done::Wrote(first) => {
+                assert!(op.old.is_empty());
                 for (n, data) in (first..).zip(&op.writes) {
-                    let at = self.truth.iter().rposition(|e| e.n == n && !e.data.is_empty());
-                    let at = at.expect("it counts");
-                    assert_eq!(&self.truth[at].data, data);
-                    let index = at as u64 + 1;
-                    assert!(index > op.seen, "seed {}: a write in the past", self.seed);
-                    self.ok.push((index, op.began));
-                    self.seen = self.seen.max(index);
-                    let copies = self.nodes.iter().filter(|node| {
-                        let safe = &node.disk[..node.safe];
-                        safe.iter().any(|r| matches!(r, Record::Entry { entry, .. } if entry.data == *data))
-                    });
-                    // One that has just lost its folder may have had it.
-                    let copies = copies.count() + self.lost.is_some() as usize;
-                    assert!(copies > self.n / 2, "seed {}: not safe", self.seed);
+                    self.wrote(&op, n, data);
+                }
+            }
+            Done::Swapped(swapped) => {
+                assert_eq!(swapped.len(), op.old.len());
+                for ((n, data), old) in swapped.into_iter().zip(&op.writes).zip(&op.old) {
+                    if let Some(n) = n {
+                        let at = self.wrote(&op, n, data);
+                        // Nobody came in between.
+                        assert_eq!(newest(&self.truth[..at]), Some(&old[..]), "seed {}", self.seed);
+                        self.won += 1;
+                    } else {
+                        // At some moment since it was asked, there was something else.
+                        let mut then = op.seen as usize..=self.truth.len();
+                        let other = then.any(|len| newest(&self.truth[..len]) != Some(old));
+                        assert!(other, "seed {}: a wrong `no`", self.seed);
+                        assert!(self.truth.iter().all(|entry| entry.data != *data));
+                        self.refused += 1;
+                    }
                 }
             }
             Done::Retry => {
@@ -367,6 +414,25 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// Looks at a write that got `ok`, and returns how many entries are before it.
+    fn wrote(&mut self, op: &Op, n: u64, data: &[u8]) -> usize {
+        let at = self.truth.iter().rposition(|e| e.n == n && !e.data.is_empty());
+        let at = at.expect("it counts");
+        assert_eq!(self.truth[at].data, data);
+        let index = at as u64 + 1;
+        assert!(index > op.seen, "seed {}: a write in the past", self.seed);
+        self.ok.push((index, op.began));
+        self.seen = self.seen.max(index);
+        let copies = self.nodes.iter().filter(|node| {
+            let safe = &node.disk[..node.safe];
+            safe.iter().any(|r| matches!(r, Record::Entry { entry, .. } if entry.data == data))
+        });
+        // One that has just lost its folder may have had it.
+        let copies = copies.count() + self.lost.is_some() as usize;
+        assert!(copies > self.n / 2, "seed {}: not safe", self.seed);
+        at
     }
 
     /// A write that got `retry` may be there, but not behind one that began later and got `ok`.
@@ -548,7 +614,13 @@ fn keep(entries: &mut Vec<Entry>, record: &Record) {
     }
 }
 
-fn a_bad_day(seed: u64) -> (usize, u64, u32) {
+/// All writes go to the same key here.
+fn newest(entries: &[Entry]) -> Option<&[u8]> {
+    entries.iter().rev().map(|entry| &entry.data[..]).find(|data| !data.is_empty())
+}
+
+/// How many writes, reads and lost folders there were, and `swap`s that got `ok` and `no`.
+fn a_bad_day(seed: u64) -> [u64; 5] {
     let mut sim = Sim::new(seed);
     // They don't all start at the same time, and some maybe not at all for now.
     for i in 0..sim.n {
@@ -596,7 +668,7 @@ fn a_bad_day(seed: u64) -> (usize, u64, u32) {
         assert!(raft.commit + 200 > most, "seed {seed}: the disk of node {i} is behind");
     }
     sim.nothing_turned_up_late();
-    (sim.ok.len(), sim.reads, sim.lost_count)
+    [sim.ok.len() as u64, sim.reads, sim.lost_count as u64, sim.won, sim.refused]
 }
 
 /// For cases that are too rare to rely on chance.
@@ -660,21 +732,21 @@ fn many_bad_days() {
     let days: u64 = std::env::var("DAYS").map_or(400, |days| days.parse().unwrap());
     let first: u64 = std::env::var("FIRST").map_or(0, |first| first.parse().unwrap());
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get() as u64);
+    let add = |a: [u64; 5], b: [u64; 5]| std::array::from_fn(|i| a[i] + b[i]);
     let sums = std::thread::scope(|s| {
         let threads: Vec<_> = (0..threads)
             .map(|t| {
                 s.spawn(move || {
-                    (first..first + days).filter(|seed| seed % threads == t).map(a_bad_day).fold(
-                        (0, 0, 0),
-                        |sum, day| (sum.0 + day.0, sum.1 + day.1, sum.2 + day.2),
-                    )
+                    let mine = (first..first + days).filter(|seed| seed % threads == t);
+                    mine.map(a_bad_day).fold([0; 5], add)
                 })
             })
             .collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
     });
     // It isn't worth much if hardly anything happened.
-    let (ok, reads, lost) = sums.iter().fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
-    println!("{ok} writes, {reads} reads, {lost} folders lost");
-    assert!(ok as u64 > 100 * days && reads > 100 * days && lost as u64 > days / 4);
+    let [ok, reads, lost, won, refused] = sums.into_iter().fold([0; 5], add);
+    println!("{ok} writes, {reads} reads, {lost} folders lost, {won} swaps, {refused} refused");
+    assert!(ok > 100 * days && reads > 100 * days && lost > days / 4);
+    assert!(won > 20 * days && refused > 20 * days);
 }

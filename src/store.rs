@@ -118,6 +118,23 @@ struct Place {
     ends: Option<Moment>,
 }
 
+impl Place {
+    fn of(record: &Record, value: Value) -> Place {
+        Place { at: record.at, len: record.raw.len(), ends: value.ends }
+    }
+
+    /// Reads the value again. It was right a moment ago, but a disk that fails can give something
+    /// else now.
+    fn value<'a>(&self, file: &File, path: &Path, key: &[u8], raw: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+        raw.resize(self.len, 0);
+        file.read_exact_at(raw, self.at).map_err(failed("read", path))?;
+        match decode_record(raw, self.at) {
+            Some(Record { key: k, value: Some(value), .. }) if k == key => Ok(value.bytes),
+            _ => Err(damaged(path, format!("the record at byte {}", self.at))),
+        }
+    }
+}
+
 /// A key that has ended stays in here until `drop_ended`, in place of what it had before.
 type Index = BTreeMap<Vec<u8>, Place>;
 
@@ -126,7 +143,7 @@ fn note(index: &mut Index, record: &Record) {
         index.remove(record.key);
         return;
     };
-    let place = Place { at: record.at, len: record.raw.len(), ends: value.ends };
+    let place = Place::of(record, value);
     if let Some(old) = index.get_mut(record.key) {
         *old = place;
     } else {
@@ -165,16 +182,8 @@ impl Scan {
             return Ok(());
         };
         let mut raw = Vec::new();
-        for (key, &Place { at, len, .. }) in &self.index {
-            raw.resize(len, 0);
-            file.read_exact_at(&mut raw, at).map_err(failed("read", &self.path))?;
-            // It was right a moment ago. A disk that fails can give something else now.
-            match decode_record(&raw, at) {
-                Some(Record { key: k, value: Some(value), .. }) if k == key => {
-                    visit(key, value.bytes)?
-                }
-                _ => return Err(damaged(&self.path, format!("the record at byte {at}")).into()),
-            }
+        for (key, place) in &self.index {
+            visit(key, place.value(file, &self.path, key, &mut raw)?)?;
         }
         Ok(())
     }
@@ -262,6 +271,32 @@ pub struct Writer {
     /// log has got this long: to find keys that have ended, and to try again to make a new file.
     look_at: u64,
     try_at: u64,
+    /// A key, and where its newest value was when the file was checked.
+    watched: Option<(Vec<u8>, Option<Place>)>,
+}
+
+/// Puts a new value in place of `old`. None: the key has another one, or there is none, and nothing
+/// has changed.
+pub fn swap(dir: &Path, key: &[u8], old: &[u8], new: &[u8]) -> Result<Option<u64>> {
+    let Some(lock) = open_dir(dir)? else {
+        return Ok(None);
+    };
+    lock.lock().map_err(failed("lock", dir))?;
+    if open_db(dir, OpenOptions::new().read(true))?.is_none() {
+        return Ok(None);
+    }
+    let mut writer = Writer::closed(dir);
+    writer.watched = Some((key.to_vec(), None));
+    writer.reopen(&lock)?;
+    writer.seq = writer.current().1.seq;
+    // From here to `commit` no one else can change anything.
+    writer.lock = Some(lock);
+    if !writer.watched_is(old)? {
+        return Ok(None);
+    }
+    let seq = writer.change(&[Change { key, value: Some(new), seconds: None }])?;
+    writer.commit()?;
+    Ok(Some(seq))
 }
 
 /// Why there is no new file in place of the old one.
@@ -289,7 +324,14 @@ impl From<NotReplaced> for Trouble {
 impl Writer {
     /// Makes the store if it isn't there.
     pub fn new(dir: &Path) -> Result<Writer> {
-        let mut writer = Writer {
+        let mut writer = Writer::closed(dir);
+        writer.begin()?;
+        writer.lock = None;
+        Ok(writer)
+    }
+
+    fn closed(dir: &Path) -> Writer {
+        Writer {
             dir: dir.to_path_buf(),
             path: dir.join(DB),
             lock: None,
@@ -299,10 +341,8 @@ impl Writer {
             needed: Needed::default(),
             look_at: 0,
             try_at: 0,
-        };
-        writer.begin()?;
-        writer.lock = None;
-        Ok(writer)
+            watched: None,
+        }
     }
 
     /// Waits until no one else uses the store, and takes in what others changed meanwhile.
@@ -364,6 +404,9 @@ impl Writer {
             (self.look_at, self.try_at) = (0, 0);
             check(&file, &self.path, MAGIC, |record| {
                 self.needed.note(record.key, record.raw.len(), record.value);
+                if let Some((_, place)) = self.watched.as_mut().filter(|(key, _)| key == record.key) {
+                    *place = record.value.map(|value| Place::of(&record, value));
+                }
                 Ok(())
             })?
         };
@@ -394,6 +437,16 @@ impl Writer {
         }
         self.open = Some((file, head));
         Ok(())
+    }
+
+    /// Whether the watched key has this value now.
+    fn watched_is(&self, value: &[u8]) -> Result<bool> {
+        let Some((key, Some(place))) = &self.watched else { return Ok(false) };
+        if !is_there(place.ends, Moment::now()) {
+            return Ok(false);
+        }
+        let mut raw = Vec::new();
+        Ok(place.value(self.current().0, &self.path, key, &mut raw)? == value)
     }
 
     /// Notes changes that belong together: all of them will be there, or none. Returns the number

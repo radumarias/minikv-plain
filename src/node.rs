@@ -13,7 +13,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::iter::Peekable;
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::mem::take;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,9 +23,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::journal::{Journal, Place, Reader};
-use crate::line::{check_sizes, parse, Line, MAX_LINE};
+use crate::line::{check_sizes, parse, parse_swap, Line, MAX_LINE, MAX_SWAP};
 use crate::log::Trouble;
-use crate::raft::{Done, Message, Raft, Request, Response};
+use crate::raft::{Done, Message, Raft, Request, Response, Swap, Swapped};
 use crate::store::Change;
 use crate::wire;
 
@@ -57,6 +59,7 @@ enum Event {
     ConnDown { conn: u64 },
     Request { node: usize, conn: u64, request: Request },
     Write { data: Vec<Vec<u8>>, answer: Sender<Answer> },
+    Swap { swaps: Vec<Swap>, answer: Sender<Answer> },
     Read { keys: Vec<Vec<u8>>, answer: Sender<Answer> },
     /// Something is wrong with the file.
     Broken(Trouble),
@@ -67,6 +70,9 @@ impl Event {
         match self {
             Event::Write { data, .. } | Event::Request { request: Request::Write { data, .. }, .. } => {
                 data.iter().map(Vec::len).sum()
+            }
+            Event::Swap { swaps, .. } | Event::Request { request: Request::Swap { swaps, .. }, .. } => {
+                swaps.iter().map(|swap| swap.old.len() + swap.data.len()).sum()
             }
             Event::Request { request: Request::Append { entries, .. }, .. } => {
                 entries.iter().map(|entry| entry.data.len()).sum()
@@ -79,6 +85,7 @@ impl Event {
 enum Answer {
     /// The number of the first write. The others follow.
     Wrote(u64),
+    Swapped(Swapped),
     Found(Vec<Option<Place>>),
     Retry,
 }
@@ -221,6 +228,10 @@ impl Core {
                 let client = self.new_client(answer, Vec::new());
                 self.raft.write(client, data);
             }
+            Event::Swap { swaps, answer } => {
+                let client = self.new_client(answer, Vec::new());
+                self.raft.swap(client, swaps);
+            }
             Event::Read { keys, answer } => {
                 let client = self.new_client(answer, keys);
                 self.raft.read(client);
@@ -243,6 +254,7 @@ impl Core {
     /// Carries out what `raft` wants, until it wants nothing more.
     fn work(&mut self) -> Result<(), Trouble> {
         loop {
+            let written = self.decide_swaps()?;
             self.raft.pump();
             let out = self.raft.take();
             if out.is_empty() {
@@ -257,7 +269,7 @@ impl Core {
             for message in out.early {
                 self.send(message)?;
             }
-            if !out.records.is_empty() {
+            if written || !out.records.is_empty() {
                 self.journal.sync()?;
                 self.raft.synced();
             }
@@ -274,6 +286,7 @@ impl Core {
                 let Some(client) = self.clients.remove(&client) else { continue };
                 let _ = client.answer.send(match done {
                     Done::Wrote(first) => Answer::Wrote(first),
+                    Done::Swapped(swapped) => Answer::Swapped(swapped),
                     Done::Read => {
                         Answer::Found(client.keys.iter().map(|key| self.journal.find(key)).collect())
                     }
@@ -281,6 +294,33 @@ impl Core {
                 });
             }
         }
+    }
+
+    /// Returns whether it has written something, which has to be synced with the rest.
+    fn decide_swaps(&mut self) -> Result<bool, Trouble> {
+        if !self.raft.has_swaps() {
+            return Ok(false);
+        }
+        // What came in just before has to be in the journal, so that it knows what there is now.
+        let records = self.raft.take_records();
+        if !records.is_empty() {
+            self.journal.write(&records)?;
+        }
+        let newest = self.journal.newest();
+        // What the ones that win here leave behind.
+        let mut swapped: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        self.raft.decide_swaps(|Swap { old, data }| {
+            let Some((key, Some(new))) = wire::decode_change(data) else { return Ok(false) };
+            let fits = match swapped.get(key) {
+                Some(value) => value == old,
+                None => newest.has(key, old)?,
+            };
+            if fits {
+                swapped.insert(key.to_vec(), new.to_vec());
+            }
+            Ok::<_, Trouble>(fits)
+        })?;
+        Ok(!records.is_empty())
     }
 
     fn send(&self, Message { to, mut request, fetch }: Message) -> Result<(), Trouble> {
@@ -498,6 +538,7 @@ impl Door {
 /// What a line of a client wants.
 enum Want {
     Write(Vec<u8>),
+    Swap(Swap),
     Read(Vec<u8>),
     /// It is wrong, and this is why.
     Nothing(String),
@@ -512,6 +553,15 @@ fn want(line: &[u8]) -> Want {
             Err(why) => Want::Nothing(why),
         };
     }
+    if let Some(swap) = parse_swap(line) {
+        return match swap {
+            Ok([key, old, new]) => {
+                let data = wire::encode_change(key, Some(new));
+                Want::Swap(Swap { old: old.to_vec(), data })
+            }
+            Err(why) => Want::Nothing(why),
+        };
+    }
     if line.len() > MAX_LINE {
         return Want::Nothing(TOO_LONG.into());
     }
@@ -522,8 +572,23 @@ fn want(line: &[u8]) -> Want {
         Ok(Line::Change(_)) => Want::Nothing("a node can't take a `ttl` yet".into()),
         // What it says of `load` would only confuse here.
         Err(why) if !why.contains("compact") => Want::Nothing(why),
-        _ => Want::Nothing("this is not `put K V`, `del K` or `get K`".into()),
+        _ => Want::Nothing("this is not `put K V`, `swap K OLD NEW`, `del K` or `get K`".into()),
     }
+}
+
+/// The first one, and those of the same kind right behind it.
+fn gather<T>(
+    wants: &mut Peekable<impl Iterator<Item = Want>>,
+    first: T,
+    same: impl Fn(&mut Want) -> Option<T>,
+) -> Vec<T> {
+    let mut all = vec![first];
+    while all.len() < LINES_AT_ONCE {
+        let Some(next) = wants.peek_mut().and_then(&same) else { break };
+        wants.next();
+        all.push(next);
+    }
+    all
 }
 
 struct Session<'a> {
@@ -556,7 +621,7 @@ impl Session<'_> {
                 searched = start;
             }
             self.text.drain(..start);
-            if too_long || self.text.len() > MAX_LINE {
+            if too_long || self.text.len() > MAX_SWAP {
                 too_long = true;
                 self.text.clear();
             }
@@ -585,24 +650,24 @@ impl Session<'_> {
             match want {
                 Want::Nothing(why) => self.say(format!("error: {why}\n").as_bytes())?,
                 Want::Write(data) => {
-                    let mut data = vec![data];
-                    while data.len() < LINES_AT_ONCE {
-                        match wants.next_if(|want| matches!(want, Want::Write(_))) {
-                            Some(Want::Write(next)) => data.push(next),
-                            _ => break,
-                        }
-                    }
-                    self.write(data)?;
+                    self.write(gather(&mut wants, data, |want| match want {
+                        Want::Write(data) => Some(take(data)),
+                        _ => None,
+                    }))?;
                 }
                 Want::Read(key) => {
-                    let mut keys = vec![key];
-                    while keys.len() < LINES_AT_ONCE {
-                        match wants.next_if(|want| matches!(want, Want::Read(_))) {
-                            Some(Want::Read(next)) => keys.push(next),
-                            _ => break,
+                    self.read(gather(&mut wants, key, |want| match want {
+                        Want::Read(key) => Some(take(key)),
+                        _ => None,
+                    }))?;
+                }
+                Want::Swap(swap) => {
+                    self.swap(gather(&mut wants, swap, |want| match want {
+                        Want::Swap(Swap { old, data }) => {
+                            Some(Swap { old: take(old), data: take(data) })
                         }
-                    }
-                    self.read(keys)?;
+                        _ => None,
+                    }))?;
                 }
             }
         }
@@ -630,6 +695,16 @@ impl Session<'_> {
             _ => "retry\n".repeat(count as usize),
         };
         self.say(lines.as_bytes())
+    }
+
+    fn swap(&self, swaps: Vec<Swap>) -> io::Result<()> {
+        let count = swaps.len();
+        let answer = self.ask(Event::Swap { swaps, answer: self.answer.clone() })?;
+        let Answer::Swapped(swapped) = answer else {
+            return self.say("retry\n".repeat(count).as_bytes());
+        };
+        let lines = swapped.iter().map(|n| n.map_or("no\n".into(), |n| format!("ok {n}\n")));
+        self.say(lines.collect::<String>().as_bytes())
     }
 
     fn read(&self, keys: Vec<Vec<u8>>) -> io::Result<()> {

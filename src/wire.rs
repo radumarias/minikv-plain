@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Read};
 
 use crate::crc::crc64;
 use crate::log::{MAX_DATA, MAX_KEY, MAX_VALUE};
-use crate::raft::{Entry, Last, Request, Response};
+use crate::raft::{Entry, Last, Request, Response, Swap};
 
 /// Longer than any frame that a node sends.
 const MAX_FRAME: usize = 8 << 20;
@@ -17,9 +17,13 @@ const MAX_FRAME: usize = 8 << 20;
 const PUT: u8 = 1;
 const DEL: u8 = 2;
 
+pub fn change_len(key: &[u8], value: &[u8]) -> usize {
+    3 + key.len() + value.len()
+}
+
 /// A change as it stands in an entry.
 pub fn encode_change(key: &[u8], value: Option<&[u8]>) -> Vec<u8> {
-    let mut b = Vec::with_capacity(3 + key.len() + value.map_or(0, <[u8]>::len));
+    let mut b = Vec::with_capacity(change_len(key, value.unwrap_or_default()));
     b.push(if value.is_some() { PUT } else { DEL });
     b.extend((key.len() as u16).to_le_bytes());
     b.extend(key);
@@ -76,6 +80,13 @@ impl<'a> Bytes<'a> {
         let len = u32::from_le_bytes(self.array()?) as usize;
         let data = self.take(len)?;
         (len <= MAX_DATA && decode_change(data).is_some()).then(|| data.to_vec())
+    }
+
+    fn swap(&mut self) -> Option<Swap> {
+        let len = u32::from_le_bytes(self.array()?) as usize;
+        let old = self.take(len)?.to_vec();
+        let data = self.change()?;
+        (len <= MAX_VALUE && data[0] == PUT).then_some(Swap { old, data })
     }
 
     fn option(&mut self) -> Option<Option<u64>> {
@@ -156,6 +167,14 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
             b.push(4);
             put_numbers(b, &[*id, *term]);
         }
+        Request::Swap { id, term, ticket, swaps } => {
+            b.push(5);
+            put_numbers(b, &[*id, *term, *ticket]);
+            for swap in swaps {
+                put_data(b, &swap.old);
+                put_data(b, &swap.data);
+            }
+        }
     })
 }
 
@@ -189,6 +208,14 @@ pub fn decode_request(b: &[u8]) -> Option<Request> {
             Request::Write { id, term, ticket, data }
         }
         4 => Request::Read { id: b.u64()?, term: b.u64()? },
+        5 => {
+            let (id, term, ticket) = (b.u64()?, b.u64()?, b.u64()?);
+            let mut swaps = Vec::new();
+            while !b.0.is_empty() {
+                swaps.push(b.swap()?);
+            }
+            Request::Swap { id, term, ticket, swaps }
+        }
         _ => return None,
     };
     b.0.is_empty().then_some(request)
@@ -219,6 +246,11 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
             put_numbers(b, &[*id]);
             put_option(b, *index);
         }
+        Response::Swap { id, swapped } => {
+            b.extend([6, swapped.is_some() as u8]);
+            put_numbers(b, &[*id]);
+            swapped.iter().flatten().for_each(|&n| put_option(b, n));
+        }
     })
 }
 
@@ -238,6 +270,18 @@ pub fn decode_response(b: &[u8]) -> Option<Response> {
         }
         4 => Response::Write { id: b.u64()?, first: b.option()? },
         5 => Response::Read { id: b.u64()?, index: b.option()? },
+        6 => {
+            let (there, id) = (b.bool()?, b.u64()?);
+            let mut swapped = Vec::new();
+            while !b.0.is_empty() {
+                swapped.push(b.option()?);
+            }
+            // There is an answer to each of them, and never to none.
+            if there == swapped.is_empty() {
+                return None;
+            }
+            Response::Swap { id, swapped: there.then_some(swapped) }
+        }
         _ => return None,
     };
     b.0.is_empty().then_some(response)
@@ -253,6 +297,7 @@ mod tests {
         let del = encode_change(b"kk", None);
         assert_eq!(decode_change(&put), Some((&b"k"[..], Some(&b"v v"[..]))));
         assert_eq!(decode_change(&del), Some((&b"kk"[..], None)));
+        let swap = |old: &[u8], data: &Vec<u8>| Swap { old: old.to_vec(), data: data.clone() };
         let entry = |n, data: &[u8]| Entry { term: 7, n, data: data.to_vec() };
         let entries = vec![entry(1, &put), entry(1, b""), entry(2, &del)];
         let append = |entries| Request::Append {
@@ -263,6 +308,7 @@ mod tests {
             Request::Vote { term: 1, trial: true, last: (2, 3), known: 4 },
             append(vec![]),
             append(entries),
+            Request::Swap { id: 1, term: 2, ticket: 3, swaps: vec![swap(b"", &put), swap(b"o", &put)] },
             Request::Write { id: 1, term: 2, ticket: 3, data: vec![put, del] },
             Request::Read { id: 1, term: 2 },
         ] {
@@ -280,6 +326,7 @@ mod tests {
             Response::Append { asked: 1, term: 2, round: 3, fits: true, more: false, upto: 4, known: 5 },
             Response::Write { id: 1, first: Some(2) },
             Response::Read { id: 1, index: None },
+            Response::Swap { id: 1, swapped: None },
         ] {
             let b = read_frame(&mut &encode_response(&response)[..]).unwrap();
             assert_eq!(decode_response(&b), Some(response));
@@ -287,6 +334,9 @@ mod tests {
                 assert_eq!(decode_response(&b[..len]), None);
             }
         }
+        let swapped = Response::Swap { id: 1, swapped: Some(vec![Some(2), None, Some(3)]) };
+        let b = read_frame(&mut &encode_response(&swapped)[..]).unwrap();
+        assert_eq!(decode_response(&b), Some(swapped));
     }
 
     #[test]

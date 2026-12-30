@@ -17,11 +17,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use line::{check_sizes, parse, parse_seconds, Line, MAX_LINE};
+use line::{check_sizes, check_swap, parse, parse_seconds, Line, MAX_LINE};
 use log::Trouble;
 use store::{Change, Writer};
 
 const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
+       minikv <dir> swap K OLD NEW   puts NEW in place of OLD, if K still has that value
        minikv <dir> del K
        minikv <dir> get K
        minikv <dir> scan
@@ -93,6 +94,14 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
             check_sizes(key, value).map_err(Failure::Typed)?;
             let seconds = Some(parse_seconds(seconds).map_err(Failure::Typed)?);
             write(dir, &[Change { key, value: Some(value), seconds }])?;
+        }
+        [b"swap", key, old, new] => {
+            check_swap(key, old, new).map_err(Failure::Typed)?;
+            let Some(seq) = store::swap(dir, key, old, new)? else {
+                print(b"no\n")?;
+                return Ok(ExitCode::from(1));
+            };
+            print(format!("ok {seq}\n").as_bytes())?;
         }
         [b"del", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;

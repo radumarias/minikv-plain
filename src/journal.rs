@@ -11,7 +11,7 @@
 //!
 //! `node.made` is what `minikv.made` is for a store. While a node runs, it has a lock on `node.db`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crate::log::{self, *};
 use crate::raft::{Entry, Record};
 use crate::store;
-use crate::wire::{decode_change, put_numbers, Bytes};
+use crate::wire::{change_len, decode_change, put_numbers, Bytes};
 
 const DB: &str = "node.db";
 const NEW: &str = "node.db.new";
@@ -41,6 +41,9 @@ const KNOWN: u8 = 3;
 const VOTE: u8 = 4;
 const ENTRY: u8 = 5;
 const COMMIT: u8 = 6;
+
+/// The length of the key of an entry: what kind it is, and four numbers.
+const ENTRY_KEY: usize = 1 + 4 * 8;
 
 /// The key and the value of a record.
 fn encode(record: &Record) -> (Vec<u8>, &[u8]) {
@@ -143,6 +146,25 @@ impl Contents {
     fn place(&self, index: u64) -> Place {
         let (at, len) = self.places[index as usize - 1];
         Place { index, at, len }
+    }
+}
+
+/// What the keys have after all entries, those that don't count yet too.
+pub struct Newest<'a> {
+    journal: &'a Journal,
+    /// Where the last value of a key among those is, or none if the key was taken away.
+    behind: HashMap<&'a [u8], Option<Place>>,
+}
+
+impl Newest<'_> {
+    pub fn has(&self, key: &[u8], value: &[u8]) -> Result<bool> {
+        let place = self.behind.get(key).copied().unwrap_or_else(|| self.journal.find(key));
+        // Nobody has to read a long value to see that a short one is another.
+        let len = RECORD + ENTRY_KEY + change_len(key, value);
+        match place {
+            Some(place) if place.len as usize == len => Ok(self.journal.reader.value(place)? == value),
+            _ => Ok(false),
+        }
     }
 }
 
@@ -408,6 +430,15 @@ impl Journal {
         self.contents.keys.get(key).map(|&index| self.contents.place(index))
     }
 
+    pub fn newest(&self) -> Newest<'_> {
+        let behind = self.contents.waiting.iter().zip(self.contents.counted + 1..);
+        let behind = behind.filter_map(|(change, index)| {
+            let (key, there) = change.as_ref()?;
+            Some((&key[..], there.then(|| self.contents.place(index))))
+        });
+        Newest { journal: self, behind: behind.collect() }
+    }
+
     pub fn reader(&self) -> Reader {
         self.reader.clone()
     }
@@ -495,7 +526,14 @@ mod tests {
             })
         };
         assert_eq!(look(&journal), [Some("1".into()), None, None]);
+        let newest = |journal: &Journal| {
+            let newest = journal.newest();
+            [("a", "1"), ("b", "wrong"), ("c", "3"), ("c", "4"), ("c", ""), ("d", "")]
+                .map(|(key, value)| newest.has(key.as_bytes(), value.as_bytes()).unwrap())
+        };
+        assert_eq!(newest(&journal), [false, false, true, false, false, false]);
         journal.count(4);
+        assert_eq!(newest(&journal), [false, false, true, false, false, false]);
         assert_eq!(look(&journal), [None, None, Some("3".into())]);
         assert_eq!(journal.entry(3).unwrap().data, put("c", "3"));
         drop(journal);

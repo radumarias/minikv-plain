@@ -8,6 +8,11 @@
 //! * A node that doesn't lead passes on what its clients want. For a `get` it only asks the leader
 //!   how far the log counts, waits until it has got that far itself, and answers then. The leader
 //!   says so only after more than half of the nodes have confirmed that it still leads.
+//! * A `swap` is decided by the leader alone, by what its whole log says at that moment, also the
+//!   part that doesn't count yet. If the old value fits, an ordinary `put` goes into the log right
+//!   there. It can only count together with all that stands before it, so whoever wins has really
+//!   replaced that value. A `no` says something about the log too: it leaves when the log up to there
+//!   counts and, as for a `get`, more than half have confirmed the leader.
 //! * Before a node asks for votes, it asks whether it would get them. So one that was away doesn't
 //!   disturb the others.
 //! * **After `retry` a write can't turn up later**, over one that was answered with `ok` meanwhile.
@@ -83,7 +88,18 @@ pub enum Request {
     Append { term: u64, round: u64, prev: Last, commit: u64, ticket: u64, known: u8, entries: Vec<Entry> },
     Write { id: u64, term: u64, ticket: u64, data: Vec<Vec<u8>> },
     Read { id: u64, term: u64 },
+    Swap { id: u64, term: u64, ticket: u64, swaps: Vec<Swap> },
 }
+
+/// A write that is only made if its key has the value `old`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swap {
+    pub old: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+/// What became of several `swap`s: the number of the write, or none if the value was another one.
+pub type Swapped = Vec<Option<u64>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
@@ -97,6 +113,8 @@ pub enum Response {
     Write { id: u64, first: Option<u64> },
     /// So many entries have to count before the answer is right.
     Read { id: u64, index: Option<u64> },
+    /// None: as for `Write`.
+    Swap { id: u64, swapped: Option<Swapped> },
 }
 
 /// What became of something that a client wanted.
@@ -104,6 +122,7 @@ pub enum Response {
 pub enum Done {
     /// The number of the first of the writes. The others follow.
     Wrote(u64),
+    Swapped(Swapped),
     /// Now it can be read what this node has.
     Read,
     Retry,
@@ -170,6 +189,15 @@ struct Read {
     from: Asker,
 }
 
+/// `swap`s that are decided.
+struct Decided {
+    /// Has to count, and `round` has to be confirmed, before the answer is right.
+    index: u64,
+    round: u64,
+    swapped: Swapped,
+    from: Asker,
+}
+
 #[derive(Default)]
 struct Leading {
     /// Where its own time starts.
@@ -180,6 +208,9 @@ struct Leading {
     next_beat: u64,
     writes: VecDeque<Write>,
     reads: VecDeque<Read>,
+    /// `swap`s that wait for `decide_swaps`, and those that wait for their answer.
+    swaps: Vec<(Vec<Swap>, Asker)>,
+    decided: VecDeque<Decided>,
 }
 
 enum Role {
@@ -476,6 +507,10 @@ impl Raft {
             for read in leading.reads {
                 self.answer_read(read.from, None);
             }
+            let decided = leading.decided.into_iter().map(|decided| decided.from);
+            for from in leading.swaps.into_iter().map(|(_, from)| from).chain(decided) {
+                self.answer_swap(from, None);
+            }
             self.be_patient();
         }
         self.set_leader(leader);
@@ -618,19 +653,36 @@ impl Raft {
         }
     }
 
+    /// Whether more than half have said in this round, or a later one, that this one leads.
+    fn is_confirmed(&self, round: u64) -> bool {
+        let others = self.others().filter(|&p| self.peers[p].round >= round).count();
+        others + 1 >= self.majority()
+    }
+
     fn answer_reads(&mut self) {
         loop {
             let Role::Leader(leading) = &self.role else { return };
-            let Some(read) = leading.reads.front() else { return };
-            let confirmed = self.others().filter(|&p| self.peers[p].round >= read.round).count() + 1;
-            if confirmed < self.majority() || self.commit < read.index {
-                return;
+            let Some(read) = leading.reads.front() else { break };
+            if !self.is_confirmed(read.round) || self.commit < read.index {
+                break;
             }
             let (from, index) = (read.from, read.index);
             if let Role::Leader(leading) = &mut self.role {
                 leading.reads.pop_front();
             }
             self.answer_read(from, Some(index));
+        }
+        loop {
+            let Role::Leader(leading) = &self.role else { return };
+            let Some(decided) = leading.decided.front() else { return };
+            if !self.is_confirmed(decided.round) || self.commit < decided.index {
+                return;
+            }
+            if let Role::Leader(leading) = &mut self.role {
+                if let Some(Decided { from, swapped, .. }) = leading.decided.pop_front() {
+                    self.answer_swap(from, Some(swapped));
+                }
+            }
         }
     }
 
@@ -762,6 +814,18 @@ impl Raft {
         self.ask(client, to, came + TICKET_IS_OVER, |id| Request::Write { id, term, ticket, data });
     }
 
+    /// If this node leads, `decide_swaps` has to follow.
+    pub fn swap(&mut self, client: u64, swaps: Vec<Swap>) {
+        if let Role::Leader(leading) = &mut self.role {
+            return leading.swaps.push((swaps, Asker::Client(client)));
+        }
+        let (Some(to), Some((ticket, came))) = (self.leader, self.ticket) else {
+            return self.done(client, Done::Retry);
+        };
+        let term = self.term;
+        self.ask(client, to, came + TICKET_IS_OVER, |id| Request::Swap { id, term, ticket, swaps });
+    }
+
     pub fn read(&mut self, client: u64) {
         if self.leads() {
             return self.want_read(Asker::Client(client));
@@ -779,7 +843,7 @@ impl Raft {
         }
         self.last_id += 1;
         let request = request(self.last_id);
-        let write = matches!(request, Request::Write { .. });
+        let write = !matches!(request, Request::Read { .. });
         let until = self.now + GIVE_UP;
         self.asks.insert(self.last_id, Ask { client, to, write, over, until });
         self.send(to, request);
@@ -803,6 +867,43 @@ impl Raft {
         }
     }
 
+    pub fn has_swaps(&self) -> bool {
+        matches!(&self.role, Role::Leader(leading) if !leading.swaps.is_empty())
+            && self.out.fatal.is_none()
+    }
+
+    /// The records so far, if they have to be written before the rest of the output.
+    pub fn take_records(&mut self) -> Vec<Record> {
+        std::mem::take(&mut self.out.records)
+    }
+
+    /// Decides the `swap`s that have come in. `fits` says whether a key has the old value after all
+    /// entries of the log, the ones that don't count yet too, and after the `swap`s for which it
+    /// has said yes here.
+    pub fn decide_swaps<E>(&mut self, mut fits: impl FnMut(&Swap) -> Result<bool, E>) -> Result<(), E> {
+        let Role::Leader(leading) = &mut self.role else { return Ok(()) };
+        for (swaps, from) in std::mem::take(&mut leading.swaps) {
+            let mut swapped = Vec::with_capacity(swaps.len());
+            for swap in swaps {
+                swapped.push(if fits(&swap)? {
+                    self.add(self.term, swap.data);
+                    Some(self.last_n())
+                } else {
+                    None
+                });
+            }
+            // This is never before `start`, so it says how far the log counts.
+            let index = self.last_index();
+            if let Role::Leader(leading) = &mut self.role {
+                // A write that counts needs nobody to confirm anything more.
+                let round = if swapped.contains(&None) { leading.round + 1 } else { 0 };
+                leading.hurry |= round > 0;
+                leading.decided.push_back(Decided { index, round, swapped, from });
+            }
+        }
+        Ok(())
+    }
+
     fn want_read(&mut self, from: Asker) {
         if let Role::Leader(leading) = &mut self.role {
             // Only what this leader has written itself says how far the log counts.
@@ -816,6 +917,13 @@ impl Raft {
         match from {
             Asker::Client(client) => self.done(client, first.map_or(Done::Retry, Done::Wrote)),
             Asker::Node { conn, id } => self.out.responses.push((conn, Response::Write { id, first })),
+        }
+    }
+
+    fn answer_swap(&mut self, from: Asker, swapped: Option<Swapped>) {
+        match from {
+            Asker::Client(client) => self.done(client, swapped.map_or(Done::Retry, Done::Swapped)),
+            Asker::Node { conn, id } => self.out.responses.push((conn, Response::Swap { id, swapped })),
         }
     }
 
@@ -875,6 +983,14 @@ impl Raft {
                     return self.want_read(Asker::Node { conn, id });
                 }
                 Response::Read { id, index: None }
+            }
+            Request::Swap { id, term, ticket, swaps } => {
+                if term == self.term && self.now <= ticket + TICKET {
+                    if let Role::Leader(leading) = &mut self.role {
+                        return leading.swaps.push((swaps, Asker::Node { conn, id }));
+                    }
+                }
+                Response::Swap { id, swapped: None }
             }
         };
         self.out.responses.push((conn, response));
@@ -940,6 +1056,11 @@ impl Raft {
             Response::Write { id, first } => {
                 if let Some(ask) = self.asks.remove(&id) {
                     self.done(ask.client, first.map_or(Done::Retry, Done::Wrote));
+                }
+            }
+            Response::Swap { id, swapped } => {
+                if let Some(ask) = self.asks.remove(&id) {
+                    self.done(ask.client, swapped.map_or(Done::Retry, Done::Swapped));
                 }
             }
             Response::Read { id, index } => {

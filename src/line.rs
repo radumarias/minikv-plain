@@ -5,6 +5,8 @@ use crate::store::Change;
 
 /// The longest line that can be carried out.
 pub const MAX_LINE: usize = "put ".len() + MAX_KEY + 1 + MAX_VALUE + " ttl ".len() + 10;
+/// The longest `swap` line of a client of a node.
+pub const MAX_SWAP: usize = "swap ".len() + MAX_KEY + 1 + MAX_VALUE + 1 + MAX_VALUE;
 const MAX_SECONDS: u64 = 1_000_000_000;
 
 pub fn check_sizes(key: &[u8], value: &[u8]) -> Result<(), String> {
@@ -40,6 +42,18 @@ fn split_seconds(text: &[u8]) -> Option<(&[u8], &[u8])> {
     let seconds = &text[space + 1..];
     let value = text[..space].strip_suffix(b" ttl")?;
     (!seconds.is_empty() && seconds.iter().all(u8::is_ascii_digit)).then_some((value, seconds))
+}
+
+/// The key, the old value and the new one of a `swap`. None: it isn't one.
+pub fn parse_swap(line: &[u8]) -> Option<Result<[&[u8]; 3], String>> {
+    let mut parts = line.strip_prefix(b"swap ")?.splitn(3, |&b| b == b' ');
+    let (key, old, new) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(check_swap(key, old, new).map(|()| [key, old, new]))
+}
+
+pub fn check_swap(key: &[u8], old: &[u8], new: &[u8]) -> Result<(), String> {
+    check_sizes(key, old).map_err(|why| why.replace("the value", "the old value"))?;
+    check_sizes(key, new)
 }
 
 pub fn parse(line: &[u8]) -> Result<Line<'_>, String> {
