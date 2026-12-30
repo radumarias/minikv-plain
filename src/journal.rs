@@ -28,7 +28,7 @@ use crate::raft::{Entry, Record};
 use crate::store;
 use crate::wire::{decode_data, put_len, put_numbers, Bytes, Data};
 
-const DB: &str = "node.db";
+pub const DB: &str = "node.db";
 const NEW: &str = "node.db.new";
 const MADE: &str = "node.made";
 const MAGIC: &Magic = b"minikv node 1\n\0\0";
@@ -390,6 +390,33 @@ impl Stopped {
         let now = self.now();
         for (key, value) in self.contents.keys.iter().filter(|(_, value)| value.is_there(now)) {
             visit(key, &self.reader.value(self.contents.place(value.index))?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Stopped {
+    /// The number of the last write that counts.
+    pub fn last_n(&self) -> Result<u64> {
+        match self.contents.counted {
+            0 => Ok(0),
+            index => Ok(self.reader.entry(self.contents.place(index))?.n),
+        }
+    }
+
+    /// The `put` of each key that is there, with its number, in the order in which they were made.
+    pub fn each_put(&self, mut visit: impl FnMut(u64, &[u8], log::Value) -> Result<()>) -> Result<()> {
+        let now = self.now();
+        let there = self.contents.keys.values().filter(|value| value.is_there(now));
+        let mut all: Vec<u64> = there.map(|value| value.index).collect();
+        all.sort_unstable();
+        for index in all {
+            let place = self.contents.place(index);
+            let Entry { n, data, .. } = self.reader.entry(place)?;
+            let Some((Data::Put { key, value, ends }, _)) = decode_data(&data) else {
+                return Err(damaged(&self.reader.path, format!("the record at byte {}", place.at)));
+            };
+            visit(n, key, log::Value { bytes: value, ends })?;
         }
         Ok(())
     }

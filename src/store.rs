@@ -86,7 +86,7 @@ pub fn open_db(dir: &Path, options: &OpenOptions) -> Result<Option<File>> {
 
 /// Opens the store for reading, and checks all of it. The lock is gone when this returns, so
 /// nobody has to wait for a reader whose output nobody takes.
-fn read_store(dir: &Path, visit: impl FnMut(Record) -> Result<()>) -> Result<Option<File>> {
+fn read_store(dir: &Path, visit: impl FnMut(Record) -> Result<()>) -> Result<Option<(File, Head)>> {
     let Some(lock) = open_dir(dir)? else {
         return Ok(None);
     };
@@ -94,8 +94,21 @@ fn read_store(dir: &Path, visit: impl FnMut(Record) -> Result<()>) -> Result<Opt
     let Some(file) = open_db(dir, OpenOptions::new().read(true))? else {
         return Ok(None);
     };
-    check(&file, &dir.join(DB), MAGIC, visit)?;
-    Ok(Some(file))
+    let State { head, .. } = check(&file, &dir.join(DB), MAGIC, visit)?;
+    Ok(Some((file, head)))
+}
+
+/// Opens the store for a copy of its log.
+pub fn read_whole(dir: &Path) -> Result<Option<(File, Head, Whole)>> {
+    let mut count = 0;
+    let store = read_store(dir, |_| {
+        count += 1;
+        Ok(())
+    })?;
+    Ok(store.map(|(file, head)| {
+        let whole = head.whole.unwrap_or(Whole::of(count, head.seq, head.end));
+        (file, head, whole)
+    }))
 }
 
 pub fn get(dir: &Path, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -173,7 +186,7 @@ pub fn scan(dir: &Path) -> Result<Scan> {
         Ok(())
     })?;
     drop_ended(&mut index);
-    Ok(Scan { path: dir.join(DB), file, index })
+    Ok(Scan { path: dir.join(DB), file: file.map(|(file, _)| file), index })
 }
 
 impl Scan {
@@ -624,6 +637,15 @@ pub fn same_rights(old: &File, new: &File, keep_owner: bool) -> io::Result<()> {
         }
     }
     new.set_permissions(before.permissions())
+}
+
+/// Copies the log up to `end` into a new file, and checks it again on the way.
+pub fn copy_log(from: &File, path: &Path, new: &File, new_path: &Path, end: u64) -> Result<()> {
+    let failed = |e| failed("write", new_path)(e);
+    let mut out = BufWriter::with_capacity(1 << 18, new);
+    out.seek(SeekFrom::Start(LOG)).map_err(failed)?;
+    replay(from, path, (LOG, end), 0, |record| out.write_all(record.raw).map_err(failed))?;
+    out.flush().map_err(failed)
 }
 
 /// Writes the heads of a new file whose log is there already, and brings all of it to the disk.

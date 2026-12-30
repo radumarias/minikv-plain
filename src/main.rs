@@ -1,6 +1,7 @@
 //! `minikv <dir> <command>`: reads the command and says what came of it. The store is in `store`,
 //! and a node of a group in `node`.
 
+mod backup;
 mod crc;
 mod journal;
 mod line;
@@ -12,7 +13,7 @@ mod store;
 mod wire;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -28,6 +29,7 @@ const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> get K
        minikv <dir> scan
        minikv <dir> compact
+       minikv <dir> backup FOLDER   makes FOLDER, a store with what is in this one now
        minikv <dir> repair      makes a damaged store work again, and keeps the damaged file
        minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact
        minikv <dir> batch       reads such lines, without compact, and does all or nothing
@@ -138,6 +140,10 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
         [b"compact"] => {
             let seq = Writer::new(dir)?.compact()?;
+            print(format!("ok {seq}\n").as_bytes())?;
+        }
+        [b"backup", folder] if !folder.is_empty() => {
+            let seq = backup::backup(dir, Path::new(OsStr::from_bytes(folder)))?;
             print(format!("ok {seq}\n").as_bytes())?;
         }
         [b"repair"] => {

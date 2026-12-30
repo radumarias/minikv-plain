@@ -11,13 +11,13 @@
 //! store or the repaired one.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::journal;
 use crate::log::*;
-use crate::store::{finish_new, open_db, same_rights, DB, MAGIC};
+use crate::store::{copy_log, finish_new, open_db, same_rights, DB, MAGIC};
 
 /// Not the name that `compact` uses, so that nothing is lost that may be there.
 const NEW: &str = "minikv.db.repaired";
@@ -159,10 +159,7 @@ fn write_new(old: &File, path: &Path, new: &Path, Kept { seq, end, whole }: Kept
     let failed = |e| failed("write", new)(e);
     let file = File::create(new).map_err(failed)?;
     same_rights(old, &file, false).map_err(failed)?;
-    let mut out = BufWriter::with_capacity(1 << 18, &file);
-    out.seek(SeekFrom::Start(LOG)).map_err(failed)?;
-    replay(old, path, (LOG, end), 0, |record| out.write_all(record.raw).map_err(failed))?;
-    out.flush().map_err(failed)?;
+    copy_log(old, path, &file, new, end)?;
     finish_new(&file, seq, end, whole).map_err(failed)
 }
 
