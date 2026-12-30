@@ -13,6 +13,9 @@
 | `minikv <dir> compact` | makes the files small: what was replaced or deleted takes no more room | `ok N` | 0 |
 | `minikv <dir> repair` | makes a damaged store work again, with as many of its writes as can be saved | `ok N`, the last write that it kept | 0 |
 | `minikv <dir> backup FOLDER` | makes FOLDER, a store of its own that holds what is in `<dir>` at one moment | `ok N`, the last write in the copy | 0 |
+| `minikv <dir> scan limit N` | | the same, but only the first N keys. N is a whole number from 1 on, in digits | 0 |
+| `minikv <dir> scan after KEY` | | the same, but only the keys that come after KEY in this order. KEY itself needn't be there | 0 |
+| `minikv <dir> scan after KEY limit N` | | the first N of these | 0 |
 | `minikv <dir> count` | | how many keys there are | 0 |
 | `minikv <dir> count PREFIX` | | how many keys start with PREFIX, byte for byte | 0 |
 | `minikv <dir> load` | reads lines from stdin and carries them out one after the other: `put K V`, `put K V ttl SECONDS`, `del K` or `compact` | for each line `ok N`, as soon as that line is done and before it waits for the next one | 0 |
