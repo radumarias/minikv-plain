@@ -32,6 +32,8 @@ $ printf 'del old:7\nput new:7 anna\n' | minikv shop batch
 ok 7
 ```
 
+The store can also run [on several computers](#on-several-computers) that all hold the same.
+
 `shop` is the folder of the store. It is made by the first write. `INTERFACE.md` lists all commands, sizes and exit codes.
 
 ## Build
@@ -61,6 +63,38 @@ ok 7
 * If the script that writes the lines stops early, `batch` can't know that more should have come. In bash, `set -o pipefail` doesn't help against that, so write the lines to a file first if the script can fail: `make-changes > lines && minikv shop batch < lines`.
 * A batch can have 100 MB. More is refused with exit code 2.
 
+## On several computers
+
+Three computers that all hold the same go on when one of them breaks. Start one node on each, with the same list everywhere. The number is the place of this computer in the list, counted from 0:
+
+```
+one$   minikv shop node 0 10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000
+two$   minikv shop node 1 10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000
+three$ minikv shop node 2 10.0.0.1:7000,10.0.0.2:7000,10.0.0.3:7000
+```
+
+Your scripts send lines to any of them, for example with `nc` (some versions need `-N` to end when all is said):
+
+```
+$ printf 'put milk 2\nget milk\n' | nc -N 10.0.0.2 7000
+ok 1
+value 2
+```
+
+* **`ok N` means that more than half of the computers have it on their disks.** If one breaks for good, nothing is lost, and everybody who asks later gets it, wherever they ask.
+* **More than half have to run and reach each other**: 2 of 3, or 3 of 5. The others, and all if there are too few, answer `retry`.
+* **`retry` is normal for a moment**, for example in the first second after the start, and for 1 to 3 seconds after a computer broke. Ask again, here or at another one, with a short pause. A write that got `retry` may have been made or not. But it won't turn up later, over a newer write that got its `ok`.
+* **If the connection breaks before the answer**, the write may have been made too, even a moment later. Asking again with the same line is fine, as long as nobody else has written the key meanwhile.
+* **One that was away catches up by itself.** Just start it again.
+* **If a computer has lost its folder**, start it with the same command and an empty folder while all the others run. It gets everything from them. If one of the others is missing, it waits for that one, because it can't know what it had promised, and says so. Never lose the folders of two at a time, and never put back an old copy of a folder: both can make writes disappear that had their `ok`.
+* **A line without a line break at its end** isn't carried out, because the rest of it may have been lost on the way.
+* **`put K V ttl SECONDS`, `load`, `batch` and `compact`** don't work on a node for now. For many changes, send many lines without waiting for each answer.
+* **The folder keeps every write that was ever made**, so it grows. Starting a node takes about a second for each GB in it, and each write needs about 50 bytes of memory for good, besides the keys.
+* **The folder belongs to its node.** When the node is stopped, `minikv shop get milk` and `scan` show what it knew. The last second may be missing there. An ordinary store can't be turned into a node, but its keys can be copied, if keys and values have no line breaks and the keys no spaces: `minikv old scan | sed 's/^\([^\t]*\)\t/put \1 /' | nc -N 10.0.0.1 7000`. Look for `retry` and `error` in the answers.
+* **The number and the size of the list are fixed** with the first start. The addresses can change, but have to be the same everywhere again.
+* **There is no password and nothing is encrypted.** Use it only in a network of your own, and open the port to nobody else. If a name in the list means `127.0.0.1` on the computer itself, as on some systems, the others can't reach it. Then use numbers.
+* A node runs until you stop it, for example with Ctrl-C, and you can do that at any time. Messages go to stderr. If its disk fails or its file is damaged, it ends with exit code 3.
+
 ## Good to know
 
 * For many changes use `load`. It brings the lines that are already there to the disk together, so it is much faster than one `put` for each.
@@ -74,4 +108,4 @@ ok 7
 * Stores from earlier versions go on as they are. But once a store has a key with a time, or a batch was made in it, an earlier version says that it is damaged, so don't mix them.
 * To make a copy, copy the whole folder while nothing writes to it. An old copy put back in place can't be told from the real one.
 
-The store is `minikv.db`. The empty file `minikv.made` says that there has been one, so a lost `minikv.db` isn't taken for a new store. How the file is laid out stands at the top of `src/store.rs`.
+The store is `minikv.db`. The empty file `minikv.made` says that there has been one, so a lost `minikv.db` isn't taken for a new store. How the file is laid out stands at the top of `src/store.rs`. A node has `node.db` and `node.made` instead, see `src/journal.rs`. How the nodes agree stands at the top of `src/raft.rs`.

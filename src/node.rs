@@ -85,14 +85,20 @@ enum Answer {
 
 /// Runs the node until something goes wrong.
 pub fn run(dir: &Path, me: usize, addresses: Vec<String>) -> Result<(), Trouble> {
-    let listener = TcpListener::bind(&addresses[me])
-        .map_err(|e| Trouble(format!("cannot listen on {}: {e}", addresses[me])))?;
+    let listen_here = || {
+        TcpListener::bind(&addresses[me])
+            .map_err(|e| Trouble(format!("cannot listen on {}: {e}", addresses[me])))
+    };
+    // If this can't work, nothing gets made. But as long as a large file is read, clients are better
+    // turned away than kept waiting.
+    drop(listen_here()?);
     let n = addresses.len();
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let random = (time.as_nanos() as u64 ^ (std::process::id() as u64) << 32) + me as u64;
     let mut raft = Raft::new(me, n, random);
     let journal = Journal::open(dir, (me as u8, n as u8), |record| raft.remember(record))?;
 
+    let listener = listen_here()?;
     let (events, incoming) = channel();
     let start = |e: io::Error| Trouble(format!("cannot start a thread: {e}"));
     let door = Arc::new(Door {

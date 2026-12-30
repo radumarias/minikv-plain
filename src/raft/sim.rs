@@ -599,6 +599,62 @@ fn a_bad_day(seed: u64) -> (usize, u64, u32) {
     (sim.ok.len(), sim.reads, sim.lost_count)
 }
 
+/// For cases that are too rare to rely on chance.
+fn node_with(records: &[Record]) -> Raft {
+    let mut raft = Raft::new(0, 3, 1);
+    records.iter().for_each(|record| raft.remember(record).unwrap());
+    raft.start(0);
+    raft
+}
+
+#[test]
+fn a_lost_vote_is_not_given_twice() {
+    let mut raft = node_with(&[]);
+    for node in [1, 2] {
+        raft.link_up(node);
+        let hello = Response::Hello { born: true, known: 7, term: 5, last: (4, 9) };
+        raft.response(node, hello);
+    }
+    raft.take();
+    let mut ask = |term, last| {
+        raft.request(1, 1, Request::Vote { term, trial: false, last });
+        let responses = raft.take().responses;
+        matches!(responses[..], [(1, Response::Vote { granted: true, .. })])
+    };
+    // In this term it may have voted already.
+    assert!(!ask(5, (4, 9)));
+    // And this one may not have what it has confirmed.
+    assert!(!ask(6, (4, 8)));
+    assert!(ask(6, (4, 9)));
+}
+
+#[test]
+fn an_entry_of_an_earlier_leader_counts_only_with_one_of_this_one() {
+    let old = Entry { term: 2, n: 1, data: b"old".to_vec() };
+    let mut raft = node_with(&[
+        Record::Born { term: 0, spent: false, floor: (0, 0) },
+        Record::Entry { index: 1, commit: 0, entry: old },
+        Record::Vote { term: 3, vote: Some(0) },
+    ]);
+    raft.link_up(1);
+    raft.tick(1000);
+    for trial in [true, false] {
+        raft.response(1, Response::Vote { asked: 4, trial, term: 3 + !trial as u64, granted: true });
+    }
+    assert!(raft.leads());
+    raft.pump();
+    raft.take();
+    raft.synced();
+    // More than half have it, but a node with something newer could still replace it.
+    let has = |upto| {
+        Response::Append { asked: 4, term: 4, round: 0, fits: true, more: true, upto }
+    };
+    raft.response(1, has(1));
+    assert_eq!(raft.commit(), 0);
+    raft.response(1, has(2));
+    assert_eq!(raft.commit(), 2);
+}
+
 #[test]
 fn many_bad_days() {
     let days: u64 = std::env::var("DAYS").map_or(400, |days| days.parse().unwrap());

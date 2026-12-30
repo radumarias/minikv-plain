@@ -354,6 +354,8 @@ impl Journal {
 
     /// Adds records. They can be read from now on, but they are safe only after `sync`.
     pub fn write(&mut self, records: &[Record]) -> Result<()> {
+        // Afterwards a file that was cut would be as long as before again.
+        self.look_after()?;
         let mut bytes = Vec::new();
         for record in records {
             self.seq += 1;
@@ -442,5 +444,120 @@ fn lock_for_good(file: &File, dir: &Path) -> Result<()> {
             }
             Err(TryLockError::Error(e)) => return Err(failed("lock", dir)(e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::encode_change;
+
+    fn entry(index: u64, term: u64, commit: u64, change: Vec<u8>) -> Record {
+        Record::Entry { index, commit, entry: Entry { term, n: index, data: change } }
+    }
+
+    fn put(key: &str, value: &str) -> Vec<u8> {
+        encode_change(key.as_bytes(), Some(value.as_bytes()))
+    }
+
+    fn open(dir: &Path) -> (Journal, Vec<Record>) {
+        let mut records = Vec::new();
+        let journal = Journal::open(dir, (0, 3), |record| {
+            records.push(record.clone());
+            Ok(())
+        });
+        (journal.unwrap(), records)
+    }
+
+    #[test]
+    fn later_entries_replace_earlier_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut journal, records) = open(tmp.path());
+        assert!(records.is_empty());
+        let written = [
+            Record::Known(5),
+            Record::Born { term: 1, spent: true, floor: (2, 3) },
+            Record::Vote { term: 2, vote: Some(1) },
+            Record::Vote { term: 3, vote: None },
+            entry(1, 1, 0, Vec::new()),
+            entry(2, 1, 0, put("a", "1")),
+            entry(3, 1, 1, put("b", "wrong")),
+            entry(4, 1, 2, put("a", "wrong")),
+            entry(3, 2, 2, put("c", "3")),
+            entry(4, 2, 2, encode_change(b"a", None)),
+        ];
+        journal.write(&written).unwrap();
+        journal.sync().unwrap();
+        let look = |journal: &Journal| {
+            ["a", "b", "c"].map(|key| {
+                let place = journal.find(key.as_bytes())?;
+                Some(String::from_utf8(journal.reader().value(place).unwrap()).unwrap())
+            })
+        };
+        assert_eq!(look(&journal), [Some("1".into()), None, None]);
+        journal.count(4);
+        assert_eq!(look(&journal), [None, None, Some("3".into())]);
+        assert_eq!(journal.entry(3).unwrap().data, put("c", "3"));
+        drop(journal);
+        // The disk only knows that two of them count.
+        let (mut journal, records) = open(tmp.path());
+        assert_eq!(records, written);
+        assert_eq!(look(&journal), [Some("1".into()), None, None]);
+        journal.write(&[Record::Commit(3)]).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+        let stopped = read_stopped(tmp.path()).unwrap();
+        assert_eq!(stopped.get(b"c").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(stopped.get(b"b").unwrap(), None);
+    }
+
+    /// What can be on the disk when the power goes during a write, state by state.
+    #[test]
+    fn power_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join(DB);
+        let (mut journal, _) = open(tmp.path());
+        let first = [Record::Vote { term: 1, vote: Some(0) }, entry(1, 1, 0, put("a", "1"))];
+        journal.write(&first).unwrap();
+        journal.sync().unwrap();
+        let before = fs::read(&db).unwrap();
+        let second = [entry(2, 1, 1, put("b", "2")), Record::Vote { term: 2, vote: Some(2) }];
+        journal.write(&second).unwrap();
+        journal.sync().unwrap();
+        let after = fs::read(&db).unwrap();
+        drop(journal);
+        let both = [first.to_vec(), second.to_vec()].concat();
+
+        // First the records, all or a part of them, or zeros in their place. The heads are old.
+        for len in before.len()..=after.len() {
+            for zeros in [0, 1, 30] {
+                let mut disk = [&before[..], &after[before.len()..len]].concat();
+                let from = before.len().max(len.saturating_sub(zeros));
+                disk[from..].fill(0);
+                fs::write(&db, &disk).unwrap();
+                let (mut journal, records) = open(tmp.path());
+                assert_eq!(records, first);
+                // It can go on.
+                journal.write(&second).unwrap();
+                journal.sync().unwrap();
+                drop(journal);
+                assert_eq!(open(tmp.path()).1, both);
+            }
+        }
+        // Then the head, over the older one.
+        let place = if before[..HEAD] == after[..HEAD] { HEAD } else { 0 };
+        let mut whole = 0;
+        for cut in (0..=50).chain((512..HEAD).step_by(512)).chain(HEAD - 10..=HEAD) {
+            for front_is_new in [true, false] {
+                let mut disk = after.clone();
+                let old = if front_is_new { place + cut..place + HEAD } else { place..place + cut };
+                disk[old.clone()].copy_from_slice(&before[old]);
+                fs::write(&db, &disk).unwrap();
+                let (_, records) = open(tmp.path());
+                assert!(records == first || records == both);
+                whole += (records == both) as u32;
+            }
+        }
+        assert!(whole > 50);
     }
 }

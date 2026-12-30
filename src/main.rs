@@ -1,4 +1,5 @@
-//! `minikv <dir> <command>`: reads the command and says what came of it. The store is in `store`.
+//! `minikv <dir> <command>`: reads the command and says what came of it. The store is in `store`,
+//! and a node of a group in `node`.
 
 mod crc;
 mod journal;

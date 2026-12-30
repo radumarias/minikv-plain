@@ -36,7 +36,9 @@ const TICKET_IS_OVER: u64 = TICKET + 250;
 /// How long a node without a past waits for all others, if those that are there don't know it.
 const LOOK_AROUND: u64 = 2000;
 /// How long a client waits if the leader is there but doesn't answer.
-const GIVE_UP: u64 = 5000;
+const GIVE_UP: u64 = 4000;
+/// And how long for a node that still has to catch up. Another one may know more.
+const CATCH_UP: u64 = 2000;
 /// How long the disk may be behind with what counts, if nothing else is written.
 const SAVE_COMMIT: u64 = 500;
 /// How many bytes go to another node at once, if it isn't a single entry.
@@ -927,7 +929,7 @@ impl Raft {
                     Some(index) if index > self.commit => {
                         // The round that the leader made for this has already said how far the log
                         // counts, so usually there is nothing to wait for.
-                        let until = self.now + GIVE_UP;
+                        let until = self.now + CATCH_UP;
                         self.waits.push(Wait { client: ask.client, index, until });
                     }
                     Some(_) => self.done(ask.client, Done::Read),
