@@ -335,15 +335,18 @@ fn keys_end_on_all_nodes() {
     let first: u64 = client.line()[3..].parse().unwrap();
     (1..10).for_each(|k| assert_eq!(client.line(), format!("ok {}", first + k)));
     assert_eq!(client.line(), "no");
+    // By now the time of all of them has started.
+    let started = Instant::now();
     let forever = [("c", "value y"), ("d", "value ttl 3"), ("g", "value x")];
     for (key, value) in [("a", "value two words"), ("b", "value x"), ("e", "value "), ("lock", "value anna")] {
         all_get(&group, key, value);
     }
     assert_eq!(group.ask(&[1], "put h x ttl 3"), format!("ok {}", first + 10));
     assert_eq!(group.ask(&[2], "swap h x y"), format!("ok {}", first + 11));
+    let swapped = Instant::now();
     // Only a very slow machine is too late for this.
     assert!(start.elapsed() < ms(2900));
-    sleep(ms(3000).saturating_sub(start.elapsed()));
+    sleep(ms(3050).saturating_sub(started.elapsed()));
 
     // Whichever is asked first.
     assert_eq!(group.ask(&[2], "swap lock anna bert"), "no");
@@ -356,7 +359,7 @@ fn keys_end_on_all_nodes() {
         all_get(&group, key, value);
     }
     // What came with `swap` has no time.
-    sleep(ms(3200).saturating_sub(start.elapsed()));
+    sleep(ms(3050).saturating_sub(swapped.elapsed()));
     all_get(&group, "h", "value y");
     // That a key ends is no write.
     assert_eq!(group.put(&[0], "a", "new"), first + 12);
