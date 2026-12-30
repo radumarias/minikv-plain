@@ -70,6 +70,32 @@ The store can also run [on several computers](#on-several-computers) that all ho
 * In a line for `load`, only ` ttl` and a number at the very end count as a time. So a value that itself ends like that can't be stored with `load` without a time. Use `put` as a command for it.
 * `put a ttl 5` in `load` has no value in front of ` ttl 5`, so it stores the text `ttl 5`, for good. An empty value with a time has two spaces: `put a  ttl 5`.
 
+## A long list in parts
+
+```
+$ minikv shop scan limit 2
+bread	1
+butter	3
+$ minikv shop scan after butter limit 2
+milk	2
+tea	green tea
+$ minikv shop scan after tea limit 2
+```
+
+* The last key of one part leads to the next. When nothing comes any more, you have seen everything. As a script:
+
+  ```
+  last=
+  while part=$(minikv shop scan after "$last" limit 1000) && [ "$part" ]; do
+    printf '%s\n' "$part"
+    last=$(printf '%s\n' "$part" | tail -n 1 | cut -f 1)
+  done
+  ```
+* All keys come after an empty KEY, so the script can start with that. If keys or values hold tabs or line breaks, it can't find the last key that way.
+* KEY needn't be there. So nothing is left out or printed twice if somebody deletes it meanwhile.
+* **Each part shows the store as it is at that moment.** What others change between two parts can be seen or not, depending on where it is. For the whole list at one moment, take `scan` alone.
+* Each part reads the whole file, so take parts that aren't too small. Thousands of keys at once are fine.
+
 ## Changes that belong together
 
 * `batch` takes the same lines as `load`, without `compact`. It reads until its input ends, and only then uses the store, so nobody waits for it meanwhile.

@@ -37,6 +37,39 @@ fn put_del_get_scan_compact() {
 }
 
 #[test]
+fn scan_in_parts() {
+    let kv = Kv::new();
+    kv.run(&["scan", "limit", "2"]).is(0, "");
+    kv.run(&["scan", "after", "a"]).is(0, "");
+    assert!(!kv.dir.exists());
+    kv.load("put d 4\nput b 2\nput a 1\nput c 3\n");
+    kv.run(&["scan", "limit", "2"]).is(0, "a\t1\nb\t2\n");
+    kv.run(&["scan", "after", "b", "limit", "2"]).is(0, "c\t3\nd\t4\n");
+    kv.run(&["scan", "after", "d", "limit", "2"]).is(0, "");
+    kv.run(&["scan", "after", "b"]).is(0, "c\t3\nd\t4\n");
+    kv.run(&["scan", "after", "b", "limit", "0001"]).is(0, "c\t3\n");
+    // More than there are, and more than any number here can be.
+    for limit in ["4", "5", "18446744073709551616", "99999999999999999999999999"] {
+        kv.run(&["scan", "limit", limit]).is(0, "a\t1\nb\t2\nc\t3\nd\t4\n");
+    }
+    // The key needn't be there, or be one that can be.
+    for (after, first) in [("", "a"), ("A", "a"), ("a ", "b"), ("bb", "c"), (&"b".repeat(3000), "c")] {
+        let said = kv.run(&["scan", "after", after, "limit", "1"]);
+        assert_eq!((said.code, &said.out[..1]), (0, first.as_bytes()), "after {after:.10}");
+    }
+    // What is gone doesn't take a place, and what comes later has one.
+    kv.load("del a\nput b 2 ttl 1\nput bb 5\ncompact\nput aa 0 ttl 1\nput limit x\nput after y\n");
+    kv.run(&[&b"put"[..], b"\xff\x01", b"z"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    kv.run(&["scan", "limit", "2"]).is(0, "after\ty\nbb\t5\n");
+    kv.run(&["scan", "after", "aa", "limit", "1"]).is(0, "after\ty\n");
+    kv.run(&["scan", "after", "limit", "limit", "1"]).is(0, b"\xff\x01\tz\n");
+    kv.run(&["scan", "after", "after", "limit", "1"]).is(0, "bb\t5\n");
+    kv.run(&[&b"scan"[..], b"after", b"\xff"]).is(0, b"\xff\x01\tz\n");
+    kv.run(&[&b"scan"[..], b"after", b"\xff\x01"]).is(0, "");
+}
+
+#[test]
 fn count_all_or_those_that_start_alike() {
     let kv = Kv::new();
     let count = |prefix: &[u8], n: u32| {
@@ -122,6 +155,22 @@ fn wrong_commands_do_nothing() {
         &["get"],
         &["get", &long],
         &["scan", "a"],
+        &["scan", "limit"],
+        &["scan", "limit", ""],
+        &["scan", "limit", "0"],
+        &["scan", "limit", "00"],
+        &["scan", "limit", "+1"],
+        &["scan", "limit", "-1"],
+        &["scan", "limit", "1.5"],
+        &["scan", "limit", " 1"],
+        &["scan", "limit", "a"],
+        &["scan", "limit", "1", "2"],
+        &["scan", "limit", "1", "after", "a"],
+        &["scan", "after"],
+        &["scan", "after", "a", "1"],
+        &["scan", "after", "a", "limit"],
+        &["scan", "after", "a", "limit", "0"],
+        &["scan", "after", "a", "limit", "1", "2"],
         &["compact", "a"],
         &["count", "a", "b"],
         &["repair", "a"],
@@ -614,6 +663,17 @@ proptest! {
         single.run(&["scan"]).is(0, &all);
         loaded.run(&["scan"]).is(0, &all);
         batched.run(&["scan"]).is(0, &all);
+        let (mut parts, mut last) = (Vec::new(), None);
+        loop {
+            let after = last.as_ref().map_or(vec![], |key: &Vec<u8>| vec![&b"after"[..], key]);
+            let said = single.run(&[&[&b"scan"[..]], &after[..], &[b"limit", b"2"]].concat());
+            let next: Vec<_> = map.iter().filter(|(k, _)| last.as_ref().is_none_or(|last| **k > last)).take(2).collect();
+            said.is(0, next.iter().flat_map(|(k, v)| [&k[..], b"\t", v, b"\n"].concat()).collect::<Vec<u8>>());
+            parts.extend(said.out);
+            let Some((key, _)) = next.last() else { break };
+            last = Some(key.to_vec());
+        }
+        assert_eq!(parts, all);
         single.run(&["count"]).is(0, format!("{}\n", map.len()));
         let alike = map.keys().filter(|key| key.starts_with(b"a")).count();
         single.run(&["count", "a"]).is(0, format!("{alike}\n"));

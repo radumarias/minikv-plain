@@ -27,7 +27,7 @@ const USED: &str = "a\t3\nc\t4\nd\t6\n";
 fn refuses(kv: &Kv, what: &str) {
     let before = fs::read(kv.db()).ok();
     for args in [
-        &["scan"][..], &["count"], &["count", "a"], &["get", "a"], &["put", "a", "9"], &["swap", "a", "3", "9"], &["swap", "a", "9", "3"],
+        &["scan"][..], &["scan", "limit", "1"], &["scan", "after", "x"], &["count"], &["count", "a"], &["get", "a"], &["put", "a", "9"], &["swap", "a", "3", "9"], &["swap", "a", "9", "3"],
         &["compact"], &["load"], &["batch"],
     ] {
         let said = kv.run(args);

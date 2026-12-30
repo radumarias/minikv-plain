@@ -1001,6 +1001,10 @@ fn the_folder_belongs_to_the_node() {
     group.run(0, &["get", "d"]).is(1, "");
     let all = "a\t1\nb\t2 3\ne\tx\n";
     group.run(0, &["scan"]).is(0, all);
+    group.run(0, &["scan", "limit", "2"]).is(0, "a\t1\nb\t2 3\n");
+    // `d` has ended and takes no place.
+    group.run(0, &["scan", "after", "b", "limit", "1"]).is(0, "e\tx\n");
+    group.run(0, &["scan", "after", "e"]).is(0, "");
     group.run(0, &["count"]).is(0, "3\n");
     group.run(0, &["count", "d"]).is(0, "0\n");
     group.run(0, &["count", "e"]).is(0, "1\n");
