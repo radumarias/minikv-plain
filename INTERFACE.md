@@ -34,15 +34,17 @@ A client opens a TCP connection to any node and sends lines that end with a line
 | Line | Answer |
 |---|---|
 | `put K V` | `ok N`, when the write is safe on the disks of more than half of the nodes |
+| `put K V ttl SECONDS` | the same, and the key is gone by itself that many seconds later |
 | `del K` | `ok N`, the same way. The key may be missing already |
 | `swap K OLD NEW` | `ok N`, the same way, if the value of K was OLD, or `no` if at some moment between the question and the answer it was another one or there was no such key. K and OLD have no spaces in them, and NEW is everything after the space behind OLD. If OLD is empty, two spaces follow K |
 | `get K` | `value V`, or `none` if there is no such key |
 
 * **`retry`** can be the answer to each of them: this node can't say it right now, for example because another one has to do it or too few are there. A write that got `retry`, or no answer because the connection broke, may have happened or not. The client asks again, here or at another node.
-* A line that isn't one of these gets an answer that begins with `error`, and nothing is stored. The connection stays usable. K and V are as in a line for `load`, with the same limits. A `put` line with a time (`ttl`) gets `error` on a node, for now. A `swap` line has no time: `ttl 5` at its end belongs to NEW.
+* A line that isn't one of these gets an answer that begins with `error`, and nothing is stored. The connection stays usable. K and V are as in a line for `load`, with the same limits. A time is written as in a line for `load`, and 0 or more than 1000000000 gets `error`. A `swap` line has no time: `ttl 5` at its end belongs to NEW.
 * **N** goes up with each write of the group. It may skip numbers.
 * All answers fit one order of all writes, the same for everybody, `no` too: once a write was answered with `ok`, or a `get` has shown it, no later `get` on any node gives something older.
 * While more than half of the nodes run and reach each other, a client that keeps asking them all gets something else than `retry` within 10 seconds, also right after a node died. A node that comes back catches up without any help, also after `kill -9` or a power cut. One node whose folder was lost may start again with an empty one while all the others are there.
+* The time of a key starts when its `put` is carried out. The clocks of the computers may differ by a few seconds, and a key may end that much too early or too late, also after nodes stood still. But the answers still fit one order: once any node has answered as if a key had ended, with `none` or with `no`, no running node gives its old value any more, whatever the clocks say and whichever nodes are restarted.
 * At least 50 clients can be connected to a node at once. What a client sends, or does not read, never ends a node or holds up the others for long.
 * Only the user's own computers reach the ports. There is no password.
 * The folder of a node belongs to the node. Commands that write there (`put`, `swap`, `del`, `load`, `batch`, `compact`) end with exit code 3, also while it is stopped, and so does `node` on a folder that already holds an ordinary store. When the node is stopped, `get` and `scan` work on its folder and show what this node knows; the writes of the last seconds before the stop may be missing there. While it runs, they may work or end with exit code 3.
