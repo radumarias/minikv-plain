@@ -1,7 +1,13 @@
 //! `minikv <dir> <command>`: reads the command and says what came of it. The store is in `store`.
 
 mod crc;
+mod journal;
+mod line;
+mod log;
+mod node;
+mod raft;
 mod store;
+mod wire;
 
 use std::env;
 use std::ffi::OsString;
@@ -10,7 +16,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::ExitCode;
 
-use store::{Change, Trouble, Writer, MAX_KEY, MAX_VALUE};
+use line::{check_sizes, parse, parse_seconds, Line, MAX_LINE};
+use log::Trouble;
+use store::{Change, Writer};
 
 const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> del K
@@ -18,11 +26,9 @@ const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> scan
        minikv <dir> compact
        minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact
-       minikv <dir> batch       reads such lines, without compact, and does all or nothing";
+       minikv <dir> batch       reads such lines, without compact, and does all or nothing
+       minikv <dir> node ID ADDR,ADDR,...   runs node ID of a group, counted from 0";
 
-/// The longest line that `load` can carry out.
-const MAX_LINE: usize = "put ".len() + MAX_KEY + 1 + MAX_VALUE + " ttl ".len() + 10;
-const MAX_SECONDS: u64 = 1_000_000_000;
 const READ_SIZE: usize = 1 << 18;
 /// The most bytes that `batch` takes. They are all kept in memory.
 const MAX_BATCH: usize = 100_000_000;
@@ -93,7 +99,11 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
         [b"get", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;
-            let Some(mut value) = store::get(dir, key)? else {
+            let found = match journal::is_node(dir)? {
+                true => journal::read_stopped(dir)?.get(key)?,
+                false => store::get(dir, key)?,
+            };
+            let Some(mut value) = found else {
                 return Ok(ExitCode::from(1));
             };
             value.push(b'\n');
@@ -101,12 +111,16 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
         [b"scan"] => {
             let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
-            store::scan(dir)?.each(|key, value| {
+            let print = |key: &[u8], value: &[u8]| {
                 [key, b"\t", value, b"\n"]
                     .iter()
                     .try_for_each(|part| out.write_all(part))
                     .map_err(output_failed)
-            })?;
+            };
+            match journal::is_node(dir)? {
+                true => journal::read_stopped(dir)?.each(print)?,
+                false => store::scan(dir)?.each(print)?,
+            }
             out.flush().map_err(output_failed)?;
         }
         [b"compact"] => {
@@ -115,31 +129,42 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
         [b"load"] => load(dir)?,
         [b"batch"] => batch(dir)?,
+        [b"node", id, addresses] => {
+            let (id, addresses) = parse_group(id, addresses).map_err(Failure::Typed)?;
+            node::run(dir, id, addresses)?;
+        }
         _ => return Err(wrong()),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_sizes(key: &[u8], value: &[u8]) -> Result<(), String> {
-    if key.is_empty() {
-        return Err("the key is empty".into());
+fn parse_group(id: &[u8], addresses: &[u8]) -> Result<(usize, Vec<String>), String> {
+    let addresses: Vec<String> = std::str::from_utf8(addresses)
+        .map_err(|_| "the addresses are not text")?
+        .split(',')
+        .map(String::from)
+        .collect();
+    for (i, address) in addresses.iter().enumerate() {
+        let good = address.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+        });
+        if !good {
+            return Err(format!("`{address}` is not an address like host:port"));
+        }
+        if addresses[..i].contains(address) {
+            return Err(format!("`{address}` is in the list twice"));
+        }
     }
-    if key.len() > MAX_KEY {
-        return Err(format!("the key has {} bytes, more than {MAX_KEY}", key.len()));
+    if addresses.len() > node::MAX_NODES {
+        return Err(format!("a group has at most {} nodes", node::MAX_NODES));
     }
-    if value.len() > MAX_VALUE {
-        return Err(format!("the value has {} bytes, more than {MAX_VALUE}", value.len()));
-    }
-    Ok(())
-}
-
-fn parse_seconds(seconds: &[u8]) -> Result<u64, String> {
-    std::str::from_utf8(seconds)
+    let id = std::str::from_utf8(id)
         .ok()
-        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse().ok())
-        .filter(|s| (1..=MAX_SECONDS).contains(s))
-        .ok_or_else(|| format!("the seconds are not a whole number from 1 to {MAX_SECONDS}"))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse().ok())
+        .filter(|&id| id < addresses.len())
+        .ok_or_else(|| format!("the ID is not a number from 0 to {}", addresses.len() - 1))?;
+    Ok((id, addresses))
 }
 
 fn print(bytes: &[u8]) -> Result<(), Failure> {
@@ -152,45 +177,6 @@ fn write(dir: &Path, changes: &[Change]) -> Result<(), Failure> {
     let seq = writer.change(changes)?;
     writer.commit()?;
     print(format!("ok {seq}\n").as_bytes())
-}
-
-enum Line<'a> {
-    Change(Change<'a>),
-    Compact,
-}
-
-/// Takes the value and the seconds apart, if the text ends like `V ttl SECONDS`.
-fn split_seconds(text: &[u8]) -> Option<(&[u8], &[u8])> {
-    let space = text.iter().rposition(|&b| b == b' ')?;
-    let seconds = &text[space + 1..];
-    let value = text[..space].strip_suffix(b" ttl")?;
-    (!seconds.is_empty() && seconds.iter().all(u8::is_ascii_digit)).then_some((value, seconds))
-}
-
-fn parse(line: &[u8]) -> Result<Line<'_>, String> {
-    if line.len() > MAX_LINE {
-        return Err("it is too long".into());
-    }
-    if line == b"compact" {
-        return Ok(Line::Compact);
-    }
-    if let Some(rest) = line.strip_prefix(b"put ") {
-        if let Some(space) = rest.iter().position(|&b| b == b' ') {
-            let (key, rest) = (&rest[..space], &rest[space + 1..]);
-            let (value, seconds) = match split_seconds(rest) {
-                Some((value, seconds)) => (value, Some(parse_seconds(seconds)?)),
-                None => (rest, None),
-            };
-            check_sizes(key, value)?;
-            return Ok(Line::Change(Change { key, value: Some(value), seconds }));
-        }
-    } else if let Some(key) = line.strip_prefix(b"del ") {
-        if !key.contains(&b' ') {
-            check_sizes(key, b"")?;
-            return Ok(Line::Change(Change { key, value: None, seconds: None }));
-        }
-    }
-    Err("this is not `put K V`, `put K V ttl SECONDS`, `del K` or `compact`".into())
 }
 
 /// Takes all lines before it does anything, so a wrong one, or an input that fails, changes nothing.

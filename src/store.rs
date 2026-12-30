@@ -35,305 +35,30 @@
 //! file got lost isn't taken for a new one.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Display;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::{fchown, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crc::crc64;
+use crate::journal;
+use crate::log::*;
 
-pub const MAX_KEY: usize = 1024;
-pub const MAX_VALUE: usize = 1_000_000;
-
-const DB: &str = "minikv.db";
+pub const DB: &str = "minikv.db";
 const NEW: &str = "minikv.db.new";
-const MADE: &str = "minikv.made";
+pub const MADE: &str = "minikv.made";
 
-const MAGIC: &[u8; 16] = b"minikv store 1\n\0";
-const HEAD: usize = 4096;
-const LOG: u64 = 2 * HEAD as u64;
-const RECORD: usize = 22;
+const MAGIC: &Magic = b"minikv store 1\n\0";
 /// A log that isn't longer than this is never made small without being asked.
 const ROOM: u64 = 1_000_000;
-const DELETED: u32 = u32::MAX;
-const ENDS: u32 = 1 << 31;
-const GOES_ON: u16 = 1 << 15;
-
-/// What is wrong with the store, in words for people.
-#[derive(Debug)]
-pub struct Trouble(pub String);
-
-type Result<T> = std::result::Result<T, Trouble>;
-
-fn failed<'a>(what: &'a str, path: &'a Path) -> impl Fn(io::Error) -> Trouble + 'a {
-    move |e| Trouble(format!("cannot {what} {}: {e}", path.display()))
-}
-
-fn damaged(path: &Path, why: impl Display) -> Trouble {
-    Trouble(format!("{} is damaged: {why}", path.display()))
-}
-
-/// A moment by the clock of the system, in microseconds since 1970.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-struct Moment(u64);
-
-impl Moment {
-    fn now() -> Moment {
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Moment(since.as_micros() as u64)
-    }
-
-    fn plus_seconds(self, seconds: u64) -> Moment {
-        Moment(self.0.saturating_add(seconds.saturating_mul(1_000_000)))
-    }
-}
-
-/// What a write stores under a key.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Value<'a> {
-    bytes: &'a [u8],
-    /// From this moment on the key is gone.
-    ends: Option<Moment>,
-}
 
 /// How long the log may get before a write makes it small, if this much of it is still needed.
 fn limit(needed: u64) -> u64 {
     2 * needed + ROOM
 }
 
-// ---------------------------------------------------------------- heads
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Head {
-    /// Counts the heads written to this file. Its last bit says which of the two places it is in.
-    round: u64,
-    /// The number of the last write.
-    seq: u64,
-    /// Where the log ends.
-    end: u64,
-}
-
-impl Head {
-    fn encode(&self) -> [u8; HEAD] {
-        let mut b = [0; HEAD];
-        b[..16].copy_from_slice(MAGIC);
-        b[16..24].copy_from_slice(&self.round.to_le_bytes());
-        b[24..32].copy_from_slice(&self.seq.to_le_bytes());
-        b[32..40].copy_from_slice(&self.end.to_le_bytes());
-        let crc = crc64(&b[..HEAD - 8]);
-        b[HEAD - 8..].copy_from_slice(&crc.to_le_bytes());
-        b
-    }
-
-    fn decode(b: &[u8; HEAD], place: u64) -> Option<Head> {
-        let head = Head {
-            round: u64_at(b, 16),
-            seq: u64_at(b, 24),
-            end: u64_at(b, 32),
-        };
-        let good = b[..16] == *MAGIC
-            && u64_at(b, HEAD - 8) == crc64(&b[..HEAD - 8])
-            && head.round % 2 == place
-            && head.end >= LOG;
-        good.then_some(head)
-    }
-
-    fn write(&self, file: &File) -> io::Result<()> {
-        file.write_all_at(&self.encode(), self.round % 2 * HEAD as u64)
-    }
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
-
-fn read_heads(file: &File, path: &Path) -> Result<[Option<Head>; 2]> {
-    let mut heads = [None; 2];
-    for (place, head) in heads.iter_mut().enumerate() {
-        let mut b = [0; HEAD];
-        match file.read_exact_at(&mut b, (place * HEAD) as u64) {
-            Ok(()) => *head = Head::decode(&b, place as u64),
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                return Err(damaged(path, "it is too short"))
-            }
-            Err(e) => return Err(failed("read", path)(e)),
-        }
-    }
-    Ok(heads)
-}
-
-/// The newer of two whole heads.
-fn newest(a: Head, b: Head) -> Option<Head> {
-    let (old, new) = if a.round < b.round { (a, b) } else { (b, a) };
-    (old.round + 1 == new.round && old.seq <= new.seq && old.end <= new.end).then_some(new)
-}
-
-// ---------------------------------------------------------------- records
-
-struct Record<'a> {
-    at: u64,
-    seq: u64,
-    key: &'a [u8],
-    /// None: the key was taken away.
-    value: Option<Value<'a>>,
-    /// The next record belongs to this one. After `compact` this says nothing any more.
-    goes_on: bool,
-    raw: &'a [u8],
-}
-
-fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<Value>, goes_on: bool) {
-    let start = out.len();
-    out.extend([0; 8]);
-    out.extend(seq.to_le_bytes());
-    out.extend((key.len() as u16 | if goes_on { GOES_ON } else { 0 }).to_le_bytes());
-    let ends = value.and_then(|v| v.ends);
-    let flag = if ends.is_some() { ENDS } else { 0 };
-    out.extend(value.map_or(DELETED, |v| v.bytes.len() as u32 | flag).to_le_bytes());
-    if let Some(Moment(at)) = ends {
-        out.extend(at.to_le_bytes());
-    }
-    out.extend(key);
-    out.extend(value.map_or(&[][..], |v| v.bytes));
-    let crc = crc64(&out[start + 8..]);
-    out[start..start + 8].copy_from_slice(&crc.to_le_bytes());
-}
-
-/// The length of the whole record, if its first bytes can be true.
-fn record_len(start: &[u8; RECORD]) -> Option<usize> {
-    let key = (u16::from_le_bytes([start[16], start[17]]) & !GOES_ON) as usize;
-    let (ends, value) = match u32::from_le_bytes(start[18..22].try_into().unwrap()) {
-        DELETED => (0, 0),
-        n if n & ENDS != 0 => (8, (n & !ENDS) as usize),
-        n => (0, n as usize),
-    };
-    ((1..=MAX_KEY).contains(&key) && value <= MAX_VALUE).then_some(RECORD + ends + key + value)
-}
-
-/// Takes a whole record apart. Its length has been checked with `record_len`.
-fn decode_record(raw: &[u8], at: u64) -> Option<Record<'_>> {
-    if u64_at(raw, 0) != crc64(&raw[8..]) {
-        return None;
-    }
-    let key_len = u16::from_le_bytes([raw[16], raw[17]]);
-    let value_len = u32::from_le_bytes(raw[18..22].try_into().unwrap());
-    let deleted = value_len == DELETED;
-    let ends = (!deleted && value_len & ENDS != 0).then(|| Moment(u64_at(raw, RECORD)));
-    let key_at = if ends.is_some() { RECORD + 8 } else { RECORD };
-    let (key, bytes) = raw[key_at..].split_at((key_len & !GOES_ON) as usize);
-    Some(Record {
-        at,
-        seq: u64_at(raw, 8),
-        key,
-        value: (!deleted).then_some(Value { bytes, ends }),
-        goes_on: key_len & GOES_ON != 0,
-        raw,
-    })
-}
-
-/// Reads and checks every record between two places in the log. Returns the last number in it.
-fn replay<E: From<Trouble>>(
-    file: &File,
-    path: &Path,
-    (from, to): (u64, u64),
-    mut last: u64,
-    mut visit: impl FnMut(Record) -> std::result::Result<(), E>,
-) -> std::result::Result<u64, E> {
-    let mut input = BufReader::with_capacity(1 << 18, file);
-    input.seek(SeekFrom::Start(from)).map_err(failed("read", path))?;
-    let bad = |at: u64| damaged(path, format!("the record at byte {at} is not what was written"));
-    let mut raw = Vec::new();
-    let mut at = from;
-    while at < to {
-        let mut start = [0; RECORD];
-        if to - at < RECORD as u64 {
-            return Err(bad(at).into());
-        }
-        input.read_exact(&mut start).map_err(failed("read", path))?;
-        let len = record_len(&start).ok_or_else(|| bad(at))?;
-        if to - at < len as u64 {
-            return Err(bad(at).into());
-        }
-        raw.clear();
-        raw.extend(start);
-        raw.resize(len, 0);
-        input.read_exact(&mut raw[RECORD..]).map_err(failed("read", path))?;
-        let record = decode_record(&raw, at).ok_or_else(|| bad(at))?;
-        if record.seq <= last {
-            return Err(bad(at).into());
-        }
-        last = record.seq;
-        visit(record)?;
-        at += len as u64;
-    }
-    Ok(last)
-}
-
-struct State {
-    head: Head,
-    /// The newest head is missing. `head` is what it has to say.
-    rebuilt: bool,
-}
-
-/// Finds out how far the log goes, and reads and checks all of it.
-fn check(file: &File, path: &Path, mut visit: impl FnMut(Record) -> Result<()>) -> Result<State> {
-    let heads = read_heads(file, path)?;
-    let len = file.metadata().map_err(failed("read", path))?.len();
-    let (head, rebuilt) = match heads {
-        [Some(a), Some(b)] => {
-            let head = newest(a, b).ok_or_else(|| damaged(path, "its two heads don't fit"))?;
-            (head, false)
-        }
-        [Some(head), None] | [None, Some(head)] => (head, true),
-        [None, None] => {
-            return Err(damaged(path, "it doesn't start like a store of this version"))
-        }
-    };
-    if len < head.end {
-        let missing = head.end - len;
-        return Err(damaged(path, format!("the last {missing} bytes are missing")));
-    }
-    let last = replay(file, path, (LOG, head.end), 0, &mut visit)?;
-    if last > head.seq {
-        return Err(damaged(path, "a record is newer than the head"));
-    }
-    if !rebuilt {
-        return Ok(State { head, rebuilt });
-    }
-    let (mut seq, mut goes_on) = (head.seq, false);
-    let lost = |_| damaged(path, "one of its heads can't be read");
-    replay(file, path, (head.end, len), head.seq, |record| {
-        seq += 1;
-        if record.seq != seq {
-            return Err(Trouble(String::new()));
-        }
-        goes_on = record.goes_on;
-        visit(record)
-    })
-    .map_err(lost)?;
-    if seq == head.seq || goes_on {
-        return Err(lost(Trouble(String::new())));
-    }
-    let head = Head { round: head.round + 1, seq, end: len };
-    Ok(State { head, rebuilt })
-}
-
 // ---------------------------------------------------------------- the folder
-
-/// Opens the folder, so that it can be locked and synced. None if there is no such folder.
-fn open_dir(dir: &Path) -> Result<Option<File>> {
-    let file = match File::open(dir) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed("open", dir)(e)),
-    };
-    if !file.metadata().map_err(failed("read", dir))?.is_dir() {
-        return Err(Trouble(format!("{} is not a folder", dir.display())));
-    }
-    Ok(Some(file))
-}
 
 /// Opens the file of the store. None if this is a folder without a store.
 fn open_db(dir: &Path, options: &OpenOptions) -> Result<Option<File>> {
@@ -344,30 +69,14 @@ fn open_db(dir: &Path, options: &OpenOptions) -> Result<Option<File>> {
             if made.try_exists().map_err(failed("read", &made))? {
                 return Err(Trouble(format!("{} is missing", db.display())));
             }
+            if journal::is_node(dir)? {
+                let why = "belongs to a node. Only the group can change what is in it";
+                return Err(Trouble(format!("{} {why}", dir.display())));
+            }
             Ok(None)
         }
         Err(e) => Err(failed("open", &db)(e)),
     }
-}
-
-/// Makes sure that the folder itself is still there after a power failure. It and the folders above
-/// it may be new, also from an earlier run that was killed.
-fn sync_parents(dir: &Path) -> Result<()> {
-    let dir = dir.canonicalize().map_err(failed("find", dir))?;
-    let device = |p: &Path| p.metadata().map(|m| m.dev()).map_err(failed("read", p));
-    let here = device(&dir)?;
-    for parent in dir.ancestors().skip(1) {
-        if device(parent)? != here {
-            break;
-        }
-        match File::open(parent) {
-            Ok(file) => file.sync_all().map_err(failed("sync", parent))?,
-            // A folder that this user can't read is one that was there before.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-            Err(e) => return Err(failed("open", parent)(e)),
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------- reading
@@ -382,7 +91,7 @@ fn read_store(dir: &Path, visit: impl FnMut(Record) -> Result<()>) -> Result<Opt
     let Some(file) = open_db(dir, OpenOptions::new().read(true))? else {
         return Ok(None);
     };
-    check(&file, &dir.join(DB), visit)?;
+    check(&file, &dir.join(DB), MAGIC, visit)?;
     Ok(Some(file))
 }
 
@@ -633,7 +342,7 @@ impl Writer {
         let there = fs::metadata(&self.path).map_err(failed("read", &self.path))?;
         let mine = file.metadata().map_err(failed("read", &self.path))?;
         Ok((there.dev(), there.ino(), there.len()) == (mine.dev(), mine.ino(), head.end)
-            && match read_heads(file, &self.path)? {
+            && match read_heads(file, &self.path, MAGIC)? {
                 [Some(a), Some(b)] => newest(a, b) == Some(*head),
                 _ => false,
             })
@@ -653,7 +362,7 @@ impl Writer {
         let State { head, rebuilt } = {
             self.needed = Needed::default();
             (self.look_at, self.try_at) = (0, 0);
-            check(&file, &self.path, |record| {
+            check(&file, &self.path, MAGIC, |record| {
                 self.needed.note(record.key, record.raw.len(), record.value);
                 Ok(())
             })?
@@ -679,7 +388,7 @@ impl Writer {
         }
         // If a sync failed earlier, the system can hold a head that isn't on the disk, and not know
         // it. Writing the same bytes again makes the next sync take them along.
-        head.write(&file).map_err(failed("write", &self.path))?;
+        head.write(&file, MAGIC).map_err(failed("write", &self.path))?;
         if rebuilt {
             file.sync_data().map_err(failed("sync", &self.path))?;
         }
@@ -716,7 +425,7 @@ impl Writer {
             };
             file.write_all_at(&self.waiting, head.end)
                 .and_then(|()| file.sync_data())
-                .and_then(|()| next.write(file))
+                .and_then(|()| next.write(file, MAGIC))
                 .and_then(|()| file.sync_data())
                 .map_err(failed("write", &self.path))?;
             if let Some((_, head)) = &mut self.open {
@@ -827,7 +536,7 @@ impl Writer {
             out.flush().map_err(failed)?;
         }
         for round in 0..2 {
-            Head { round, seq, end }.write(&file).map_err(failed)?;
+            Head { round, seq, end }.write(&file, MAGIC).map_err(failed)?;
         }
         file.sync_all().map_err(failed)
     }
@@ -914,7 +623,7 @@ mod tests {
         assert_eq!(newest(head(4), head(5)), Some(head(5)));
         assert_eq!(newest(head(6), head(5)), Some(head(6)));
         assert_eq!(newest(head(4), head(7)), None);
-        assert_eq!(Head::decode(&head(5).encode(), 1), Some(head(5)));
-        assert_eq!(Head::decode(&head(5).encode(), 0), None);
+        assert_eq!(Head::decode(&head(5).encode(MAGIC), MAGIC, 1), Some(head(5)));
+        assert_eq!(Head::decode(&head(5).encode(MAGIC), MAGIC, 0), None);
     }
 }
