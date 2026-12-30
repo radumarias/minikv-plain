@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::os::unix::fs::{fchown, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -202,16 +203,33 @@ pub fn count(dir: &Path, prefix: &[u8]) -> Result<usize> {
     Ok(index.len())
 }
 
+/// Which keys a `scan` prints.
+#[derive(Clone, Copy)]
+pub struct Part<'a> {
+    /// Only those that come after this one, if it is given. It needn't be there.
+    pub after: Option<&'a [u8]>,
+    /// Not more than this.
+    pub limit: usize,
+}
+
+impl Part<'_> {
+    pub fn of<'m, V>(&self, map: &'m BTreeMap<Vec<u8>, V>) -> impl Iterator<Item = (&'m Vec<u8>, &'m V)> {
+        let from = self.after.map_or(Bound::Unbounded, Bound::Excluded);
+        map.range::<[u8], _>((from, Bound::Unbounded))
+    }
+}
+
 impl Scan {
     pub fn each<E: From<Trouble>>(
         &self,
+        part: Part,
         mut visit: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let Some(file) = &self.file else {
             return Ok(());
         };
         let mut raw = Vec::new();
-        for (key, place) in &self.index {
+        for (key, place) in part.of(&self.index).take(part.limit) {
             visit(key, place.value(file, &self.path, key, &mut raw)?)?;
         }
         Ok(())

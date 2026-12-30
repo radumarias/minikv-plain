@@ -21,13 +21,13 @@ use std::process::ExitCode;
 
 use line::{check_sizes, check_swap, parse, parse_seconds, Line, MAX_LINE};
 use log::Trouble;
-use store::{Change, Writer};
+use store::{Change, Part, Writer};
 
 const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> swap K OLD NEW   puts NEW in place of OLD, if K still has that value
        minikv <dir> del K
        minikv <dir> get K
-       minikv <dir> scan
+       minikv <dir> scan [after KEY] [limit N]   all keys, or those after KEY, or the first N
        minikv <dir> count [PREFIX]   how many keys there are, or how many start with PREFIX
        minikv <dir> compact
        minikv <dir> backup FOLDER   makes FOLDER, a store with what is in this one now
@@ -125,20 +125,10 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
             value.push(b'\n');
             print(&value)?;
         }
-        [b"scan"] => {
-            let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
-            let print = |key: &[u8], value: &[u8]| {
-                [key, b"\t", value, b"\n"]
-                    .iter()
-                    .try_for_each(|part| out.write_all(part))
-                    .map_err(output_failed)
-            };
-            match journal::is_node(dir)? {
-                true => journal::read_stopped(dir)?.each(print)?,
-                false => store::scan(dir)?.each(print)?,
-            }
-            out.flush().map_err(output_failed)?;
-        }
+        [b"scan"] => scan(dir, None, None)?,
+        [b"scan", b"limit", limit] => scan(dir, None, Some(limit))?,
+        [b"scan", b"after", key] => scan(dir, Some(key), None)?,
+        [b"scan", b"after", key, b"limit", limit] => scan(dir, Some(key), Some(limit))?,
         [b"count"] => count(dir, b"")?,
         [b"count", prefix] => count(dir, prefix)?,
         [b"compact"] => {
@@ -199,6 +189,29 @@ fn parse_group(id: &[u8], addresses: &[u8]) -> Result<(usize, Vec<String>), Stri
 fn print(bytes: &[u8]) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush()).map_err(output_failed)
+}
+
+fn scan(dir: &Path, after: Option<&[u8]>, limit: Option<&[u8]>) -> Result<(), Failure> {
+    let limit = limit.map(parse_limit).transpose().map_err(Failure::Typed)?;
+    let part = Part { after, limit: limit.unwrap_or(usize::MAX) };
+    let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+    let print = |key: &[u8], value: &[u8]| {
+        [key, b"\t", value, b"\n"].iter().try_for_each(|part| out.write_all(part)).map_err(output_failed)
+    };
+    match journal::is_node(dir)? {
+        true => journal::read_stopped(dir)?.each(part, print)?,
+        false => store::scan(dir)?.each(part, print)?,
+    }
+    out.flush().map_err(output_failed)
+}
+
+/// More than there can be is fine too.
+fn parse_limit(limit: &[u8]) -> Result<usize, String> {
+    if limit.is_empty() || !limit.iter().all(u8::is_ascii_digit) || limit.iter().all(|&b| b == b'0') {
+        return Err("the limit is not a whole number from 1 on".into());
+    }
+    let digits = std::str::from_utf8(limit).unwrap_or_default();
+    Ok(digits.parse().unwrap_or(usize::MAX))
 }
 
 fn count(dir: &Path, prefix: &[u8]) -> Result<(), Failure> {

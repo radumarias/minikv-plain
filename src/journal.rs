@@ -385,10 +385,12 @@ impl Stopped {
 
     pub fn each<E: From<Trouble>>(
         &self,
+        part: store::Part,
         mut visit: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let now = self.now();
-        for (key, value) in self.contents.keys.iter().filter(|(_, value)| value.is_there(now)) {
+        let there = part.of(&self.contents.keys).filter(|(_, value)| value.is_there(now));
+        for (key, value) in there.take(part.limit) {
             visit(key, &self.reader.value(self.contents.place(value.index))?)?;
         }
         Ok(())
