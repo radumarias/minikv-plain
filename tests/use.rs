@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use common::{command, Kv};
 use proptest::prelude::*;
@@ -66,6 +67,18 @@ fn wrong_commands_do_nothing() {
         &["put", "a", "b", "c"],
         &["put", "", "b"],
         &["put", &long, "b"],
+        &["put", "a", "b", "ttl"],
+        &["put", "a", "b", "ttl", ""],
+        &["put", "a", "b", "ttl", "0"],
+        &["put", "a", "b", "ttl", "1000000001"],
+        &["put", "a", "b", "ttl", "99999999999999999999999"],
+        &["put", "a", "b", "ttl", "+5"],
+        &["put", "a", "b", "ttl", "-5"],
+        &["put", "a", "b", "ttl", "1.5"],
+        &["put", "a", "b", "ttl", " 5"],
+        &["put", "a", "b", "TTL", "5"],
+        &["put", "a", "b", "ttl", "5", "c"],
+        &["put", "", "b", "ttl", "5"],
         &["del"],
         &["del", ""],
         &["get"],
@@ -96,12 +109,85 @@ fn load_reads_values_with_spaces() {
 }
 
 #[test]
+fn keys_that_end_by_themselves() {
+    let kv = Kv::new();
+    let start = Instant::now();
+    kv.run(&["put", "old", "1"]).is(0, "ok 1\n");
+    kv.run(&["put", "session", "anna", "ttl", "2"]).is(0, "ok 2\n");
+    kv.load("put old 2 ttl 2\nput empty  ttl 2\nput kept x ttl 1\nput kept y\nput long z ttl 1000000000\n")
+        .is(0, "ok 3\nok 4\nok 5\nok 6\nok 7\n");
+    // Compacting takes the time along.
+    kv.run(&["compact"]).is(0, "ok 7\n");
+    let there = kv.run(&["scan"]);
+    let session = kv.run(&["get", "session"]);
+    let small = fs::metadata(kv.db()).unwrap().len();
+    // Only a very slow machine gets here too late to say.
+    if start.elapsed() < Duration::from_secs(2) {
+        session.is(0, "anna\n");
+        there.is(0, "empty\t\nkept\ty\nlong\tz\nold\t2\nsession\tanna\n");
+    }
+    std::thread::sleep(Duration::from_millis(2100));
+
+    for _ in 0..2 {
+        // What `old` had before doesn't come back.
+        for key in ["session", "old", "empty"] {
+            kv.run(&["get", key]).is(1, "");
+        }
+        kv.run(&["get", "kept"]).is(0, "y\n");
+        kv.run(&["scan"]).is(0, "kept\ty\nlong\tz\n");
+        kv.run(&["compact"]).is(0, "ok 7\n");
+    }
+    assert!(fs::metadata(kv.db()).unwrap().len() < small);
+    kv.run(&["del", "session"]).is(0, "ok 8\n");
+    kv.run(&["put", "old", "3"]).is(0, "ok 9\n");
+    kv.run(&["scan"]).is(0, "kept\ty\nlong\tz\nold\t3\n");
+}
+
+#[test]
+fn which_lines_have_a_time() {
+    let kv = Kv::new();
+    let lines = "put a two words ttl 5000\nput b x ttl 5 ttl 5000\nput c x ttl 5 \nput d x ttl\n\
+        put e x ttl five\nput f xttl 5\nput g ttl 5\nput h x  ttl 0005000\nput ttl ttl ttl 5000\n\
+        put i x TTL 5\nput j x ttl  5\nput k x\tttl 5\nput l x ttl 5\r\nput m x ttl -5\n";
+    assert_eq!(kv.load(lines).code, 0);
+    let expected = "a\ttwo words\nb\tx ttl 5\nc\tx ttl 5 \nd\tx ttl\ne\tx ttl five\nf\txttl 5\n\
+        g\tttl 5\nh\tx \ni\tx TTL 5\nj\tx ttl  5\nk\tx\tttl 5\nl\tx ttl 5\r\nm\tx ttl -5\nttl\tttl\n";
+    kv.run(&["scan"]).is(0, expected);
+    // In a command, the value is what it is.
+    kv.run(&["put", "a", "x ttl 1"]).is(0, "ok 15\n");
+    kv.run(&["get", "a"]).is(0, "x ttl 1\n");
+    kv.run(&["put", "a", "ttl", "ttl", "5000"]).is(0, "ok 16\n");
+    kv.run(&["get", "a"]).is(0, "ttl\n");
+}
+
+/// `tests/old/store-1` was made before keys could end, with
+/// `put a 1`, `put gone x`, `put b  two words `, `compact`, `put login x ttl 1`, `put a 3`,
+/// `del gone`, `put empty ` in one `load`, and then one `put`.
+#[test]
+fn a_store_from_before_keys_could_end() {
+    let kv = Kv::new();
+    fs::create_dir(&kv.dir).unwrap();
+    for name in ["minikv.db", "minikv.made"] {
+        let old = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/old/store-1/").to_string() + name;
+        fs::copy(old, kv.dir.join(name)).unwrap();
+    }
+    let all = "a\t3\nb\t two words \nempty\t\nlogin\tx ttl 1\ntab\tkey\tline\nbreak\n";
+    kv.run(&["scan"]).is(0, all);
+    kv.run(&["get", "login"]).is(0, "x ttl 1\n");
+    kv.run(&["put", "z", "new", "ttl", "5000"]).is(0, "ok 9\n");
+    kv.run(&["scan"]).is(0, format!("{all}z\tnew\n"));
+    kv.run(&["compact"]).is(0, "ok 9\n");
+    kv.run(&["scan"]).is(0, format!("{all}z\tnew\n"));
+}
+
+#[test]
 fn load_stops_at_a_wrong_line() {
     let long_key = format!("put {} v", "k".repeat(1025));
     let long_value = format!("put k {}", "v".repeat(1_000_001));
     let endless = "put k ".to_string() + &"v".repeat(3_000_000);
     for wrong in [
-        "", "put", "put a", "put  v", "del", "del ", "del a b", "compact ", "get a", " put a b",
+        "", "put a b ttl 0", "put a b ttl 1000000001", "put a b ttl 99999999999999999999999",
+        "put  v ttl 5", "put", "put a", "put  v", "del", "del ", "del a b", "compact ", "get a", " put a b",
         &long_key, &long_value, &endless,
     ] {
         let kv = Kv::new();
@@ -122,7 +208,8 @@ fn the_largest_and_strangest_keys_and_values() {
     let value: Vec<u8> = (0..1_000_000u32).map(|i| (i % 246 + 10) as u8).skip(1).chain([0]).collect();
     let value: Vec<u8> = value.into_iter().map(|b| if b == b'\n' { 0 } else { b }).collect();
     let line = [&b"put \0\xfe "[..], &value, b"\n"].concat();
-    kv.load([&line[..], &line, b"compact\n"].concat()).is(0, "ok 2\nok 3\nok 3\n");
+    let with_time = [&line[..line.len() - 1], b" ttl 1000000000\n"].concat();
+    kv.load([&line[..], &with_time, b"compact\n"].concat()).is(0, "ok 2\nok 3\nok 3\n");
     // A NUL can't be in an argument, so look at it through scan.
     let said = kv.run(&["scan"]);
     assert!(said.out.starts_with(&[&b"\0\xfe\t"[..], &value, b"\n"].concat()));
@@ -238,7 +325,8 @@ fn a_hundred_thousand_keys() {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Put(Vec<u8>, Vec<u8>),
+    /// Whether it ends some time, but not during the test.
+    Put(Vec<u8>, Vec<u8>, bool),
     Del(Vec<u8>),
     Compact,
 }
@@ -248,7 +336,7 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
     let key = || prop::collection::vec(prop::sample::select(&b"ab\xff\x01\t"[..]), 1..3);
     let value = prop::collection::vec(prop::num::u8::ANY.prop_filter("", |&b| b != 0 && b != 10), 0..40);
     let op = prop_oneof![
-        6 => (key(), value).prop_map(|(k, v)| Op::Put(k, v)),
+        6 => (key(), value, any::<bool>()).prop_map(|(k, v, ends)| Op::Put(k, v, ends)),
         3 => key().prop_map(Op::Del),
         1 => Just(Op::Compact),
     ];
@@ -266,7 +354,11 @@ proptest! {
         let (mut n, mut lines, mut oks) = (0, Vec::new(), String::new());
         for op in &ops {
             let args: Vec<&[u8]> = match op {
-                Op::Put(k, v) => { map.insert(k, v); vec![b"put", k, v] }
+                Op::Put(k, v, ends) => {
+                    map.insert(k, v);
+                    let time: &[&[u8]] = if *ends { &[b"ttl", b"5000"] } else { &[] };
+                    [&[&b"put"[..], k, v], time].concat()
+                }
                 Op::Del(k) => { map.remove(k); vec![b"del", k] }
                 Op::Compact => vec![b"compact"],
             };

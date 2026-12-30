@@ -6,6 +6,9 @@
 //! 8192   the log  records, one after the other: crc, seq, key length, value length, key, value
 //! ```
 //!
+//! For a key that ends by itself, the highest bit of the value length is set, and the time when it
+//! ends stands before the key. Versions before this one take such a record for damage.
+//!
 //! A write adds its records to the log and syncs them. Then it writes a head that says how far the
 //! log goes now, and syncs that. Only then it is reported as done. Heads take turns, so the one
 //! before is still whole if the power goes while the new one is written.
@@ -29,6 +32,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crc::crc64;
 
@@ -44,6 +48,7 @@ const HEAD: usize = 4096;
 const LOG: u64 = 2 * HEAD as u64;
 const RECORD: usize = 22;
 const DELETED: u32 = u32::MAX;
+const ENDS: u32 = 1 << 31;
 
 /// What is wrong with the store, in words for people.
 #[derive(Debug)]
@@ -57,6 +62,29 @@ fn failed<'a>(what: &'a str, path: &'a Path) -> impl Fn(io::Error) -> Trouble + 
 
 fn damaged(path: &Path, why: impl Display) -> Trouble {
     Trouble(format!("{} is damaged: {why}", path.display()))
+}
+
+/// A moment by the clock of the system, in microseconds since 1970.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Moment(u64);
+
+impl Moment {
+    fn now() -> Moment {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        Moment(since.as_micros() as u64)
+    }
+
+    fn plus_seconds(self, seconds: u64) -> Moment {
+        Moment(self.0.saturating_add(seconds.saturating_mul(1_000_000)))
+    }
+}
+
+/// What a write stores under a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Value<'a> {
+    bytes: &'a [u8],
+    /// From this moment on the key is gone.
+    ends: Option<Moment>,
 }
 
 // ---------------------------------------------------------------- heads
@@ -133,18 +161,23 @@ struct Record<'a> {
     seq: u64,
     key: &'a [u8],
     /// None: the key was taken away.
-    value: Option<&'a [u8]>,
+    value: Option<Value<'a>>,
     raw: &'a [u8],
 }
 
-fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) {
+fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<Value>) {
     let start = out.len();
     out.extend([0; 8]);
     out.extend(seq.to_le_bytes());
     out.extend((key.len() as u16).to_le_bytes());
-    out.extend(value.map_or(DELETED, |v| v.len() as u32).to_le_bytes());
+    let ends = value.and_then(|v| v.ends);
+    let flag = if ends.is_some() { ENDS } else { 0 };
+    out.extend(value.map_or(DELETED, |v| v.bytes.len() as u32 | flag).to_le_bytes());
+    if let Some(Moment(at)) = ends {
+        out.extend(at.to_le_bytes());
+    }
     out.extend(key);
-    out.extend(value.unwrap_or_default());
+    out.extend(value.map_or(&[][..], |v| v.bytes));
     let crc = crc64(&out[start + 8..]);
     out[start..start + 8].copy_from_slice(&crc.to_le_bytes());
 }
@@ -152,23 +185,30 @@ fn encode_record(out: &mut Vec<u8>, seq: u64, key: &[u8], value: Option<&[u8]>) 
 /// The length of the whole record, if its first bytes can be true.
 fn record_len(start: &[u8; RECORD]) -> Option<usize> {
     let key = u16::from_le_bytes([start[16], start[17]]) as usize;
-    let value = match u32::from_le_bytes(start[18..22].try_into().unwrap()) {
-        DELETED => 0,
-        n => n as usize,
+    let (ends, value) = match u32::from_le_bytes(start[18..22].try_into().unwrap()) {
+        DELETED => (0, 0),
+        n if n & ENDS != 0 => (8, (n & !ENDS) as usize),
+        n => (0, n as usize),
     };
-    ((1..=MAX_KEY).contains(&key) && value <= MAX_VALUE).then_some(RECORD + key + value)
+    ((1..=MAX_KEY).contains(&key) && value <= MAX_VALUE).then_some(RECORD + ends + key + value)
 }
 
 /// Takes a whole record apart. Its length has been checked with `record_len`.
 fn decode_record(raw: &[u8], at: u64) -> Option<Record<'_>> {
+    if u64_at(raw, 0) != crc64(&raw[8..]) {
+        return None;
+    }
     let key_len = u16::from_le_bytes([raw[16], raw[17]]) as usize;
-    let deleted = raw[18..22] == DELETED.to_le_bytes();
-    let (key, value) = raw[RECORD..].split_at(key_len);
-    (u64_at(raw, 0) == crc64(&raw[8..])).then_some(Record {
+    let value_len = u32::from_le_bytes(raw[18..22].try_into().unwrap());
+    let deleted = value_len == DELETED;
+    let ends = (!deleted && value_len & ENDS != 0).then(|| Moment(u64_at(raw, RECORD)));
+    let key_at = if ends.is_some() { RECORD + 8 } else { RECORD };
+    let (key, bytes) = raw[key_at..].split_at(key_len);
+    Some(Record {
         at,
         seq: u64_at(raw, 8),
         key,
-        value: (!deleted).then_some(value),
+        value: (!deleted).then_some(Value { bytes, ends }),
         raw,
     })
 }
@@ -329,25 +369,44 @@ pub fn get(dir: &Path, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut found = None;
     read_store(dir, |record| {
         if record.key == key {
-            found = record.value.map(<[u8]>::to_vec);
+            found = record.value.map(|v| (v.bytes.to_vec(), v.ends));
         }
         Ok(())
     })?;
-    Ok(found)
+    let now = Moment::now();
+    Ok(found.filter(|&(_, ends)| is_there(ends, now)).map(|(bytes, _)| bytes))
 }
 
-/// Where the record of each key is, and how long it is.
-type Index = BTreeMap<Vec<u8>, (u64, usize)>;
+fn is_there(ends: Option<Moment>, now: Moment) -> bool {
+    ends.is_none_or(|ends| now < ends)
+}
+
+/// The newest record of a key: where it is, how long it is, and when the key ends.
+struct Place {
+    at: u64,
+    len: usize,
+    ends: Option<Moment>,
+}
+
+/// A key that has ended stays in here until `drop_ended`, in place of what it had before.
+type Index = BTreeMap<Vec<u8>, Place>;
 
 fn note(index: &mut Index, record: &Record) {
-    let place = (record.at, record.raw.len());
-    if record.value.is_none() {
+    let Some(value) = record.value else {
         index.remove(record.key);
-    } else if let Some(old) = index.get_mut(record.key) {
+        return;
+    };
+    let place = Place { at: record.at, len: record.raw.len(), ends: value.ends };
+    if let Some(old) = index.get_mut(record.key) {
         *old = place;
     } else {
         index.insert(record.key.to_vec(), place);
     }
+}
+
+fn drop_ended(index: &mut Index) {
+    let now = Moment::now();
+    index.retain(|_, place| is_there(place.ends, now));
 }
 
 /// All keys and values as they are at this moment, sorted by the bytes of the keys.
@@ -363,6 +422,7 @@ pub fn scan(dir: &Path) -> Result<Scan> {
         note(&mut index, &record);
         Ok(())
     })?;
+    drop_ended(&mut index);
     Ok(Scan { path: dir.join(DB), file, index })
 }
 
@@ -375,12 +435,14 @@ impl Scan {
             return Ok(());
         };
         let mut raw = Vec::new();
-        for (key, &(at, len)) in &self.index {
+        for (key, &Place { at, len, .. }) in &self.index {
             raw.resize(len, 0);
             file.read_exact_at(&mut raw, at).map_err(failed("read", &self.path))?;
             // It was right a moment ago. A disk that fails can give something else now.
             match decode_record(&raw, at) {
-                Some(Record { key: k, value: Some(value), .. }) if k == key => visit(key, value)?,
+                Some(Record { key: k, value: Some(value), .. }) if k == key => {
+                    visit(key, value.bytes)?
+                }
                 _ => return Err(damaged(&self.path, format!("the record at byte {at}")).into()),
             }
         }
@@ -502,12 +564,24 @@ impl Writer {
         Ok(())
     }
 
-    /// Notes a change, and returns its number. It is done when `commit` has returned.
-    pub fn change(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
+    /// Notes a new value, and returns the number of this write. It is done when `commit` has
+    /// returned. The seconds start now, not before others have let go of the store.
+    pub fn put(&mut self, key: &[u8], bytes: &[u8], seconds: Option<u64>) -> Result<u64> {
         self.begin()?;
+        let ends = seconds.map(|s| Moment::now().plus_seconds(s));
+        Ok(self.change(key, Some(Value { bytes, ends })))
+    }
+
+    /// Notes that a key is taken away, just like `put`.
+    pub fn del(&mut self, key: &[u8]) -> Result<u64> {
+        self.begin()?;
+        Ok(self.change(key, None))
+    }
+
+    fn change(&mut self, key: &[u8], value: Option<Value>) -> u64 {
         self.seq += 1;
         encode_record(&mut self.waiting, self.seq, key, value);
-        Ok(self.seq)
+        self.seq
     }
 
     /// Brings the changes safely to the disk, all together, and lets others use the store.
@@ -543,6 +617,7 @@ impl Writer {
             note(&mut index, &record);
             Ok(())
         })?;
+        drop_ended(&mut index);
         let lock = self.lock.as_ref().expect("begin has locked the folder");
         self.replace(lock, head.seq, Some((file, head.end, &index)))?;
         self.lock = None;
@@ -574,7 +649,7 @@ impl Writer {
             let mut out = BufWriter::with_capacity(1 << 18, &file);
             out.seek(SeekFrom::Start(LOG)).map_err(&failed)?;
             replay(old, &self.path, (LOG, old_end), 0, |record| {
-                if index.get(record.key).is_some_and(|&(at, _)| at == record.at) {
+                if index.get(record.key).is_some_and(|place| place.at == record.at) {
                     out.write_all(record.raw).map_err(&failed)?;
                     end += record.raw.len() as u64;
                 }
@@ -595,13 +670,30 @@ mod tests {
 
     #[test]
     fn records_come_back_as_they_were() {
-        for (key, value) in [(&b"k"[..], Some(&b""[..])), (b"\0\xff\n", Some(b"v v")), (b"k", None)] {
+        let forever = |bytes| Some(Value { bytes, ends: None });
+        let for_a_while = |bytes| Some(Value { bytes, ends: Some(Moment(1 << 50)) });
+        for (key, value) in [
+            (&b"k"[..], forever(&b""[..])),
+            (b"\0\xff\n", forever(b"v v")),
+            (b"k", None),
+            (b"k", for_a_while(b"")),
+            (b"kk", for_a_while(b"v v")),
+        ] {
             let mut raw = Vec::new();
             encode_record(&mut raw, 7, key, value);
             assert_eq!(record_len(raw[..RECORD].try_into().unwrap()), Some(raw.len()));
             let record = decode_record(&raw, 0).unwrap();
             assert_eq!((record.seq, record.key, record.value), (7, key, value));
         }
+    }
+
+    #[test]
+    fn a_key_is_gone_from_the_moment_it_ends() {
+        let ends = Moment(5).plus_seconds(2);
+        assert_eq!(ends, Moment(2_000_005));
+        assert!(is_there(Some(ends), Moment(2_000_004)));
+        assert!(!is_there(Some(ends), ends));
+        assert!(is_there(None, Moment(u64::MAX)));
     }
 
     #[test]

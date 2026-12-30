@@ -16,7 +16,7 @@ fn used() -> Kv {
     kv.load("put a 1\nput b 2\nput a 3\ncompact\n").is(0, "ok 1\nok 2\nok 3\nok 3\n");
     kv.run(&["put", "c", "4"]).is(0, "ok 4\n");
     kv.run(&["del", "b"]).is(0, "ok 5\n");
-    kv.run(&["put", "d", "6"]).is(0, "ok 6\n");
+    kv.run(&["put", "d", "6", "ttl", "1000000000"]).is(0, "ok 6\n");
     kv
 }
 const USED: &str = "a\t3\nc\t4\nd\t6\n";

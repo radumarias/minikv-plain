@@ -18,6 +18,13 @@ $ minikv shop compact
 ok 4
 ```
 
+A value that is only good for a while, like a login, can end by itself. This one is gone after half an hour, as if it had never been there:
+
+```
+$ minikv shop put session anna ttl 1800
+ok 5
+```
+
 `shop` is the folder of the store. It is made by the first write. `INTERFACE.md` lists all commands, sizes and exit codes.
 
 ## Build
@@ -29,6 +36,15 @@ ok 4
 * **`ok N` means it is on the disk.** It is printed after the disk has confirmed the write. If the program is killed or the power goes before that, the write may be there or not, but everything that got its `ok` is there.
 * **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either. There is no repair command, so keep a copy of what matters.
 * **Several scripts can use one store at the same time.** Writes wait for each other for a moment. `scan` shows the store as it was when it started, and you can write to the store while you read its output. A `load` that waits for its next line holds up nobody.
+
+## Keys that end by themselves
+
+* The time starts when the value is written. A new `put` replaces the value and the time: without `ttl` it stays for good. What the key had before never comes back.
+* The time goes by the clock of your computer, also while the computer is off. If you set the clock forward, keys end earlier. If you set it back, they stay longer, and one that has just ended can be there again until you run `compact`.
+* `scan` shows what was there when it started, also if a key ends while it prints.
+* In a line for `load`, only ` ttl` and a number at the very end count as a time. So a value that itself ends like that can't be stored with `load` without a time. Use `put` as a command for it.
+* `put a ttl 5` in `load` has no value in front of ` ttl 5`, so it stores the text `ttl 5`, for good. An empty value with a time has two spaces: `put a  ttl 5`.
+* Stores from before go on as they are. Once a store has a key with a time, a `minikv` from before says that the store is damaged, so don't mix them.
 
 ## Good to know
 

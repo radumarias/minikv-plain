@@ -12,15 +12,16 @@ use std::process::ExitCode;
 
 use store::{Trouble, Writer, MAX_KEY, MAX_VALUE};
 
-const USAGE: &str = "usage: minikv <dir> put K V
+const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> del K
        minikv <dir> get K
        minikv <dir> scan
        minikv <dir> compact
-       minikv <dir> load        reads lines from stdin: put K V, del K or compact";
+       minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact";
 
 /// The longest line that `load` can carry out.
-const MAX_LINE: usize = "put ".len() + MAX_KEY + 1 + MAX_VALUE;
+const MAX_LINE: usize = "put ".len() + MAX_KEY + 1 + MAX_VALUE + " ttl ".len() + 10;
+const MAX_SECONDS: u64 = 1_000_000_000;
 const READ_SIZE: usize = 1 << 18;
 
 enum Failure {
@@ -76,11 +77,16 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
     match command[..] {
         [b"put", key, value] => {
             check_sizes(key, value).map_err(Failure::Typed)?;
-            write_one(dir, key, Some(value))?;
+            write_one(dir, |writer| writer.put(key, value, None))?;
+        }
+        [b"put", key, value, b"ttl", seconds] => {
+            check_sizes(key, value).map_err(Failure::Typed)?;
+            let seconds = parse_seconds(seconds).map_err(Failure::Typed)?;
+            write_one(dir, |writer| writer.put(key, value, Some(seconds)))?;
         }
         [b"del", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;
-            write_one(dir, key, None)?;
+            write_one(dir, |writer| writer.del(key))?;
         }
         [b"get", key] => {
             check_sizes(key, b"").map_err(Failure::Typed)?;
@@ -123,33 +129,60 @@ fn check_sizes(key: &[u8], value: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_seconds(seconds: &[u8]) -> Result<u64, String> {
+    std::str::from_utf8(seconds)
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|s| (1..=MAX_SECONDS).contains(s))
+        .ok_or_else(|| format!("the seconds are not a whole number from 1 to {MAX_SECONDS}"))
+}
+
 fn print(bytes: &[u8]) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush()).map_err(output_failed)
 }
 
-fn write_one(dir: &Path, key: &[u8], value: Option<&[u8]>) -> Result<(), Failure> {
+fn write_one(
+    dir: &Path,
+    change: impl FnOnce(&mut Writer) -> Result<u64, Trouble>,
+) -> Result<(), Failure> {
     let mut writer = Writer::new(dir)?;
-    let seq = writer.change(key, value)?;
+    let seq = change(&mut writer)?;
     writer.commit()?;
     print(format!("ok {seq}\n").as_bytes())
 }
 
 enum Line<'a> {
-    Put(&'a [u8], &'a [u8]),
+    Put(&'a [u8], &'a [u8], Option<u64>),
     Del(&'a [u8]),
     Compact,
 }
 
+/// Takes the value and the seconds apart, if the text ends like `V ttl SECONDS`.
+fn split_seconds(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let space = text.iter().rposition(|&b| b == b' ')?;
+    let seconds = &text[space + 1..];
+    let value = text[..space].strip_suffix(b" ttl")?;
+    (!seconds.is_empty() && seconds.iter().all(u8::is_ascii_digit)).then_some((value, seconds))
+}
+
 fn parse(line: &[u8]) -> Result<Line<'_>, String> {
+    if line.len() > MAX_LINE {
+        return Err("it is too long".into());
+    }
     if line == b"compact" {
         return Ok(Line::Compact);
     }
     if let Some(rest) = line.strip_prefix(b"put ") {
         if let Some(space) = rest.iter().position(|&b| b == b' ') {
-            let (key, value) = (&rest[..space], &rest[space + 1..]);
+            let (key, rest) = (&rest[..space], &rest[space + 1..]);
+            let (value, seconds) = match split_seconds(rest) {
+                Some((value, seconds)) => (value, Some(parse_seconds(seconds)?)),
+                None => (rest, None),
+            };
             check_sizes(key, value)?;
-            return Ok(Line::Put(key, value));
+            return Ok(Line::Put(key, value, seconds));
         }
     } else if let Some(key) = line.strip_prefix(b"del ") {
         if !key.contains(&b' ') {
@@ -157,7 +190,7 @@ fn parse(line: &[u8]) -> Result<Line<'_>, String> {
             return Ok(Line::Del(key));
         }
     }
-    Err("this is not `put K V`, `del K` or `compact`".into())
+    Err("this is not `put K V`, `put K V ttl SECONDS`, `del K` or `compact`".into())
 }
 
 /// Lines that are there already go to the disk together. Before it reads on, and so maybe waits,
@@ -212,8 +245,8 @@ impl Loader {
     fn line(&mut self, line: &[u8]) -> Result<(), Failure> {
         self.lines += 1;
         let seq = match parse(line) {
-            Ok(Line::Put(key, value)) => self.writer.change(key, Some(value))?,
-            Ok(Line::Del(key)) => self.writer.change(key, None)?,
+            Ok(Line::Put(key, value, seconds)) => self.writer.put(key, value, seconds)?,
+            Ok(Line::Del(key)) => self.writer.del(key)?,
             Ok(Line::Compact) => {
                 self.finish()?;
                 self.writer.compact()?
