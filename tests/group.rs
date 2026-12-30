@@ -9,8 +9,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -25,14 +25,16 @@ fn ms(ms: u64) -> Duration {
 
 /// Ports that no outgoing connection gets by chance, and no other test.
 fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = 10_000 + (std::process::id() as u16).wrapping_mul(97).wrapping_add(next) % 20_000;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static FREE: OnceLock<Vec<u16>> = OnceLock::new();
+    // All are tried before the first program is started. A program that starts at the same moment
+    // would hold the port for a bit longer, and then a node can't listen there.
+    let free = FREE.get_or_init(|| {
+        let first = (std::process::id() as u16).wrapping_mul(97) % 20_000;
+        let ports = (0..500).map(|next| 10_000 + (first + next) % 20_000);
+        ports.filter(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok()).collect()
+    });
+    free[NEXT.fetch_add(1, Ordering::Relaxed)]
 }
 
 struct Group {
