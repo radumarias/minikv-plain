@@ -19,7 +19,8 @@
 //!   and writes that it had confirmed. So a node without a past first looks around. If nobody has
 //!   ever heard of it, it is new. The others remember that before they count on anything it says. If
 //!   it isn't new, it needs an answer from all others. Then it votes in none of the times that they
-//!   know of, and for nobody whose log is behind the best one that it has seen (`floor`).
+//!   know of, and for nobody whose log is behind the best one that it has seen (`floor`). Nodes keep
+//!   telling each other whom they know, so usually it is enough that anybody is there.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -34,7 +35,9 @@ const TICKET: u64 = 1000;
 /// Clocks don't run at quite the same speed.
 const TICKET_IS_OVER: u64 = TICKET + 250;
 /// How long a node without a past waits for all others, if those that are there don't know it.
-const LOOK_AROUND: u64 = 2000;
+const LOOK_AROUND: u64 = 3000;
+/// How often it asks them meanwhile. They may just have heard of it from somebody else.
+const HELLO_AGAIN: u64 = 500;
 /// How long a client waits if the leader is there but doesn't answer.
 const GIVE_UP: u64 = 4000;
 /// And how long for a node that still has to catch up. Another one may know more.
@@ -75,7 +78,7 @@ pub enum Record {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Hello,
-    Vote { term: u64, trial: bool, last: Last },
+    Vote { term: u64, trial: bool, last: Last, known: u8 },
     /// The entries follow the one that `prev` names.
     Append { term: u64, round: u64, prev: Last, commit: u64, ticket: u64, known: u8, entries: Vec<Entry> },
     Write { id: u64, term: u64, ticket: u64, data: Vec<Vec<u8>> },
@@ -89,7 +92,7 @@ pub enum Response {
     NotReady,
     Vote { asked: u64, trial: bool, term: u64, granted: bool },
     /// `upto`: its log is the same as the leader's up to here, or if not `fits`, may be.
-    Append { asked: u64, term: u64, round: u64, fits: bool, more: bool, upto: u64 },
+    Append { asked: u64, term: u64, round: u64, fits: bool, more: bool, upto: u64, known: u8 },
     /// The number of the first of the writes. None: they weren't or may not have been made.
     Write { id: u64, first: Option<u64> },
     /// So many entries have to count before the answer is right.
@@ -234,6 +237,7 @@ pub struct Raft {
     commit: u64,
 
     started: u64,
+    next_hello: u64,
     role: Role,
     leader: Option<usize>,
     /// When it last heard from a leader.
@@ -273,6 +277,7 @@ impl Raft {
             log: Vec::new(),
             commit: 0,
             started: 0,
+            next_hello: 0,
             role: Role::Follower,
             leader: None,
             heard: None,
@@ -508,7 +513,7 @@ impl Raft {
     fn ask_for_vote(&mut self, to: usize) {
         if let Role::Candidate { trial, .. } = self.role {
             let term = self.term + trial as u64;
-            self.send(to, Request::Vote { term, trial, last: self.last() });
+            self.send(to, Request::Vote { term, trial, last: self.last(), known: self.known });
         }
     }
 
@@ -689,7 +694,15 @@ impl Raft {
         };
         let more = !entries.is_empty();
         if term < self.term || (term == self.term && self.leads()) {
-            return Response::Append { asked: term, term: self.term, round, fits: false, more, upto: 0 };
+            return Response::Append {
+                asked: term,
+                term: self.term,
+                round,
+                fits: false,
+                more,
+                upto: 0,
+                known: self.known,
+            };
         }
         self.follow(term, Some(from));
         self.now_known(known);
@@ -698,7 +711,9 @@ impl Raft {
         self.be_patient();
 
         let (prev_term, prev) = prev;
-        let answer = |fits, upto| Response::Append { asked: term, term, round, fits, more, upto };
+        let known = self.known;
+        let answer =
+            |fits, upto| Response::Append { asked: term, term, round, fits, more, upto, known };
         if prev > self.last_index() {
             return answer(false, self.last_index());
         }
@@ -844,7 +859,10 @@ impl Raft {
         self.now_known(self.bit(from));
         let response = match request {
             Request::Hello => return,
-            Request::Vote { term, trial, last } => self.vote(from, term, trial, last),
+            Request::Vote { term, trial, last, known } => {
+                self.now_known(known);
+                self.vote(from, term, trial, last)
+            }
             Request::Append { .. } => self.append(from, request),
             Request::Write { id, term, ticket, data } => {
                 if self.leads() && term == self.term && self.now <= ticket + TICKET {
@@ -892,7 +910,8 @@ impl Raft {
                     _ => {}
                 }
             }
-            Response::Append { asked, term, round, fits, more, upto } => {
+            Response::Append { asked, term, round, fits, more, upto, known } => {
+                self.now_known(known);
                 if term > self.term {
                     return self.follow(term, None);
                 }
@@ -951,6 +970,10 @@ impl Raft {
         let now = self.now;
         if !self.born {
             self.look_around();
+        }
+        if !self.born && now >= self.next_hello {
+            self.next_hello = now + HELLO_AGAIN;
+            self.others().for_each(|to| self.send(to, Request::Hello));
         }
         if self.leads() {
             let there = self.others().filter(|&p| now < self.peers[p].heard + ALONE).count() + 1;

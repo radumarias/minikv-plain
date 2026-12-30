@@ -135,8 +135,8 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
 pub fn encode_request(request: &Request) -> Vec<u8> {
     frame(|b| match request {
         Request::Hello => b.push(0),
-        Request::Vote { term, trial, last } => {
-            b.extend([1, *trial as u8]);
+        Request::Vote { term, trial, last, known } => {
+            b.extend([1, *trial as u8, *known]);
             put_numbers(b, &[*term, last.0, last.1]);
         }
         Request::Append { term, round, prev, commit, ticket, known, entries } => {
@@ -164,8 +164,8 @@ pub fn decode_request(b: &[u8]) -> Option<Request> {
     let request = match b.u8()? {
         0 => Request::Hello,
         1 => {
-            let trial = b.bool()?;
-            Request::Vote { trial, term: b.u64()?, last: b.last()? }
+            let (trial, known) = (b.bool()?, b.u8()?);
+            Request::Vote { trial, known, term: b.u64()?, last: b.last()? }
         }
         2 => {
             let known = b.u8()?;
@@ -205,8 +205,8 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
             b.extend([2, *trial as u8, *granted as u8]);
             put_numbers(b, &[*asked, *term]);
         }
-        Response::Append { asked, term, round, fits, more, upto } => {
-            b.extend([3, *fits as u8, *more as u8]);
+        Response::Append { asked, term, round, fits, more, upto, known } => {
+            b.extend([3, *fits as u8, *more as u8, *known]);
             put_numbers(b, &[*asked, *term, *round, *upto]);
         }
         Response::Write { id, first } => {
@@ -232,9 +232,9 @@ pub fn decode_response(b: &[u8]) -> Option<Response> {
             Response::Vote { trial, granted, asked: b.u64()?, term: b.u64()? }
         }
         3 => {
-            let (fits, more) = (b.bool()?, b.bool()?);
+            let (fits, more, known) = (b.bool()?, b.bool()?, b.u8()?);
             let (asked, term, round, upto) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?);
-            Response::Append { asked, term, round, fits, more, upto }
+            Response::Append { asked, term, round, fits, more, upto, known }
         }
         4 => Response::Write { id: b.u64()?, first: b.option()? },
         5 => Response::Read { id: b.u64()?, index: b.option()? },
@@ -260,7 +260,7 @@ mod tests {
         };
         for request in [
             Request::Hello,
-            Request::Vote { term: 1, trial: true, last: (2, 3) },
+            Request::Vote { term: 1, trial: true, last: (2, 3), known: 4 },
             append(vec![]),
             append(entries),
             Request::Write { id: 1, term: 2, ticket: 3, data: vec![put, del] },
@@ -277,7 +277,7 @@ mod tests {
             Response::Hello { born: true, known: 5, term: 1, last: (2, 3) },
             Response::NotReady,
             Response::Vote { asked: 1, trial: false, term: 2, granted: true },
-            Response::Append { asked: 1, term: 2, round: 3, fits: true, more: false, upto: 4 },
+            Response::Append { asked: 1, term: 2, round: 3, fits: true, more: false, upto: 4, known: 5 },
             Response::Write { id: 1, first: Some(2) },
             Response::Read { id: 1, index: None },
         ] {

@@ -209,7 +209,7 @@ impl Sim {
             if out.is_empty() {
                 break;
             }
-            assert_eq!(out.fatal, None);
+            assert_eq!(out.fatal, None, "seed {}", self.seed);
             for record in &out.records {
                 keep(&mut node.entries, record);
             }
@@ -617,7 +617,7 @@ fn a_lost_vote_is_not_given_twice() {
     }
     raft.take();
     let mut ask = |term, last| {
-        raft.request(1, 1, Request::Vote { term, trial: false, last });
+        raft.request(1, 1, Request::Vote { term, trial: false, last, known: 7 });
         let responses = raft.take().responses;
         matches!(responses[..], [(1, Response::Vote { granted: true, .. })])
     };
@@ -647,7 +647,7 @@ fn an_entry_of_an_earlier_leader_counts_only_with_one_of_this_one() {
     raft.synced();
     // More than half have it, but a node with something newer could still replace it.
     let has = |upto| {
-        Response::Append { asked: 4, term: 4, round: 0, fits: true, more: true, upto }
+        Response::Append { asked: 4, term: 4, round: 0, fits: true, more: true, upto, known: 7 }
     };
     raft.response(1, has(1));
     assert_eq!(raft.commit(), 0);

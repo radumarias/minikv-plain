@@ -11,7 +11,7 @@ What the user wrote:
 * **After `retry` a write can't turn up later** over one that was sent afterwards and got its `ok`. This is more than `INTERFACE.md` asks for. It doesn't hold for a connection that broke before the answer.
 * **`get` always asks more than half of the nodes** whether the answer is still right, so it costs a trip over the network. No clock has to be right for that.
 * **A leader is missed after 1 to 2 seconds**, and a client waits up to about 4 seconds for an answer before it gets `retry`.
-* **A node with an empty folder** looks around first. If the others don't know it, it is new, and 2 seconds and more than half of the nodes are enough. If they know it, it has lost its folder, and waits until all others are there.
+* **A node with an empty folder** looks around first. If the others don't know it, it is new, and 3 seconds and more than half of the nodes are enough. If they know it, it has lost its folder, and waits until all others are there.
 * **A last line without a line break** isn't carried out on a node, other than in `load`.
 * **A line that is too long** gets its `error` when its end has come. The rest of the connection goes on.
 * **At most 500 clients at once.** With one more, the one that was quiet for the longest time is disconnected.
