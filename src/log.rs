@@ -73,6 +73,24 @@ pub struct Head {
     pub seq: u64,
     /// Where the log ends.
     pub end: u64,
+    /// Only a store says this. See `Whole`.
+    pub whole: Option<Whole>,
+}
+
+/// What `compact` left out was replaced by some later write, but not later than `seq`. So together
+/// with all records before `end`, those behind it say exactly what there was after each write from
+/// `seq` on. If nothing was left out, it is number 0 and the start of the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Whole {
+    pub seq: u64,
+    pub end: u64,
+}
+
+impl Whole {
+    /// For a file that holds so many records and has been checked up to this write.
+    pub fn of(count: u64, seq: u64, end: u64) -> Whole {
+        if count == seq { Whole { seq: 0, end: LOG } } else { Whole { seq, end } }
+    }
 }
 
 impl Head {
@@ -82,6 +100,10 @@ impl Head {
         b[16..24].copy_from_slice(&self.round.to_le_bytes());
         b[24..32].copy_from_slice(&self.seq.to_le_bytes());
         b[32..40].copy_from_slice(&self.end.to_le_bytes());
+        if let Some(Whole { seq, end }) = self.whole {
+            b[40..48].copy_from_slice(&seq.to_le_bytes());
+            b[48..56].copy_from_slice(&end.to_le_bytes());
+        }
         let crc = crc64(&b[..HEAD - 8]);
         b[HEAD - 8..].copy_from_slice(&crc.to_le_bytes());
         b
@@ -92,6 +114,8 @@ impl Head {
             round: u64_at(b, 16),
             seq: u64_at(b, 24),
             end: u64_at(b, 32),
+            // Earlier versions left zeros here.
+            whole: Some(Whole { seq: u64_at(b, 40), end: u64_at(b, 48) }).filter(|w| w.end >= LOG),
         };
         let good = b[..16] == *magic
             && u64_at(b, HEAD - 8) == crc64(&b[..HEAD - 8])
@@ -280,7 +304,7 @@ pub fn check(
     if seq == head.seq || goes_on {
         return Err(lost(Trouble(String::new())));
     }
-    let head = Head { round: head.round + 1, seq, end: len };
+    let head = Head { round: head.round + 1, seq, end: len, whole: head.whole };
     Ok(State { head, rebuilt })
 }
 

@@ -7,6 +7,7 @@ mod line;
 mod log;
 mod node;
 mod raft;
+mod repair;
 mod store;
 mod wire;
 
@@ -27,6 +28,7 @@ const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> get K
        minikv <dir> scan
        minikv <dir> compact
+       minikv <dir> repair      makes a damaged store work again, and keeps the damaged file
        minikv <dir> load        reads lines from stdin: put K V [ttl SECONDS], del K or compact
        minikv <dir> batch       reads such lines, without compact, and does all or nothing
        minikv <dir> node ID ADDR,ADDR,...   runs node ID of a group, counted from 0";
@@ -59,10 +61,6 @@ fn output_failed(e: io::Error) -> Failure {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    // If stderr is closed, there is no one to tell. The exit code still says it.
-    let tell = |message: &str| {
-        let _ = writeln!(io::stderr(), "minikv: {message}");
-    };
     match run(&args) {
         Ok(code) => code,
         Err(Failure::Typed(message)) => {
@@ -75,6 +73,11 @@ fn main() -> ExitCode {
         }
         Err(Failure::OutputClosed) => ExitCode::from(3),
     }
+}
+
+/// If stderr is closed, there is no one to tell. The exit code still says it.
+fn tell(message: &str) {
+    let _ = writeln!(io::stderr(), "minikv: {message}");
 }
 
 fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
@@ -135,6 +138,13 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
         [b"compact"] => {
             let seq = Writer::new(dir)?.compact()?;
+            print(format!("ok {seq}\n").as_bytes())?;
+        }
+        [b"repair"] => {
+            let (seq, damaged) = repair::repair(dir)?;
+            if let Some(path) = damaged {
+                tell(&format!("every write up to {seq} is kept. The damaged file is now {}", path.display()));
+            }
             print(format!("ok {seq}\n").as_bytes())?;
         }
         [b"load"] => load(dir)?,

@@ -498,7 +498,7 @@ impl Journal {
 
     pub fn sync(&mut self) -> Result<()> {
         self.look_after()?;
-        let head = Head { round: self.head.round + 1, seq: self.seq, end: self.end };
+        let head = Head { round: self.head.round + 1, seq: self.seq, end: self.end, whole: None };
         let file = &self.reader.file;
         file.sync_data()
             .and_then(|()| head.write(file, MAGIC))
@@ -547,8 +547,8 @@ fn make(new: &Path, (me, n): (u8, u8)) -> Result<()> {
     let file = File::create(new).map_err(failed("make", new))?;
     let end = LOG + first.len() as u64;
     file.write_all_at(&first, LOG)
-        .and_then(|()| Head { round: 0, seq: 1, end }.write(&file, MAGIC))
-        .and_then(|()| Head { round: 1, seq: 1, end }.write(&file, MAGIC))
+        .and_then(|()| Head { round: 0, seq: 1, end, whole: None }.write(&file, MAGIC))
+        .and_then(|()| Head { round: 1, seq: 1, end, whole: None }.write(&file, MAGIC))
         .and_then(|()| file.sync_all())
         .map_err(failed("write", new))
 }

@@ -1,7 +1,7 @@
 //! The store: one file, `minikv.db`, with two heads and a log behind them.
 //!
 //! ```text
-//! 0      head 0   4096 bytes: magic, round, seq, end, zeros, crc
+//! 0      head 0   4096 bytes: magic, round, seq, end, whole, zeros, crc
 //! 4096   head 1   the same
 //! 8192   the log  records, one after the other: crc, seq, key length, value length, key, value
 //! ```
@@ -31,13 +31,16 @@
 //! file has the changes in it already, and they are done when it is in place. If the new file can't
 //! be made, for example because the disk is full, the write goes to the log as usual.
 //!
+//! `whole` in the heads is only for `repair`, see `log::Whole`. Versions before that left zeros there
+//! and don't look at it.
+//!
 //! `minikv.made` is empty. It is made once the first `minikv.db` is safely there, so a store whose
 //! file got lost isn't taken for a new one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::{fchown, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +52,7 @@ pub const DB: &str = "minikv.db";
 const NEW: &str = "minikv.db.new";
 pub const MADE: &str = "minikv.made";
 
-const MAGIC: &Magic = b"minikv store 1\n\0";
+pub const MAGIC: &Magic = b"minikv store 1\n\0";
 /// A log that isn't longer than this is never made small without being asked.
 const ROOM: u64 = 1_000_000;
 
@@ -61,7 +64,7 @@ fn limit(needed: u64) -> u64 {
 // ---------------------------------------------------------------- the folder
 
 /// Opens the file of the store. None if this is a folder without a store.
-fn open_db(dir: &Path, options: &OpenOptions) -> Result<Option<File>> {
+pub fn open_db(dir: &Path, options: &OpenOptions) -> Result<Option<File>> {
     let (db, made) = (dir.join(DB), dir.join(MADE));
     match options.open(&db) {
         Ok(file) => Ok(Some(file)),
@@ -262,6 +265,8 @@ pub struct Writer {
     lock: Option<File>,
     /// The file that this writer has checked, and its newest head.
     open: Option<(File, Head)>,
+    /// What to say in the next head, if the newest one comes from a version that didn't say it.
+    whole: Whole,
     /// Records that aren't in the file yet, and the number of the last one.
     waiting: Vec<u8>,
     seq: u64,
@@ -336,6 +341,7 @@ impl Writer {
             path: dir.join(DB),
             lock: None,
             open: None,
+            whole: Whole { seq: 0, end: LOG },
             waiting: Vec::new(),
             seq: 0,
             needed: Needed::default(),
@@ -399,10 +405,12 @@ impl Writer {
                 options.open(&self.path).map_err(failed("open", &self.path))?
             }
         };
+        let mut count = 0;
         let State { head, rebuilt } = {
             self.needed = Needed::default();
             (self.look_at, self.try_at) = (0, 0);
             check(&file, &self.path, MAGIC, |record| {
+                count += 1;
                 self.needed.note(record.key, record.raw.len(), record.value);
                 if let Some((_, place)) = self.watched.as_mut().filter(|(key, _)| key == record.key) {
                     *place = record.value.map(|value| Place::of(&record, value));
@@ -435,6 +443,7 @@ impl Writer {
         if rebuilt {
             file.sync_data().map_err(failed("sync", &self.path))?;
         }
+        self.whole = Whole::of(count, head.seq, head.end);
         self.open = Some((file, head));
         Ok(())
     }
@@ -475,6 +484,7 @@ impl Writer {
                 round: head.round + 1,
                 seq: self.seq,
                 end: head.end + self.waiting.len() as u64,
+                whole: head.whole.or(Some(self.whole)),
             };
             file.write_all_at(&self.waiting, head.end)
                 .and_then(|()| file.sync_data())
@@ -558,19 +568,9 @@ impl Writer {
     ) -> std::result::Result<(), NotReplaced> {
         let failed = |e| NotReplaced::NoNewFile(failed("write", new)(e));
         let file = File::create(new).map_err(failed)?;
-        let mut end = LOG;
+        let (mut end, mut count) = (LOG, 0);
         if let Some((old, head)) = old {
-            let before = old.metadata().map_err(failed)?;
-            let mine = file.metadata().map_err(failed)?;
-            if (mine.uid(), mine.gid()) != (before.uid(), before.gid()) {
-                // Whoever could use the store has to be able to go on. Someone who asked for
-                // `compact` gets it anyway.
-                let given = fchown(&file, Some(before.uid()), Some(before.gid()));
-                if keep_owner {
-                    given.map_err(failed)?;
-                }
-            }
-            file.set_permissions(before.permissions()).map_err(failed)?;
+            same_rights(old, &file, keep_owner).map_err(failed)?;
             let mut out = BufWriter::with_capacity(1 << 18, &file);
             out.seek(SeekFrom::Start(LOG)).map_err(failed)?;
             let mut index = Index::new();
@@ -583,15 +583,13 @@ impl Writer {
                 if index.get(record.key).is_some_and(|place| place.at == record.at) {
                     out.write_all(record.raw).map_err(failed)?;
                     end += record.raw.len() as u64;
+                    count += 1;
                 }
                 Ok(())
             })?;
             out.flush().map_err(failed)?;
         }
-        for round in 0..2 {
-            Head { round, seq, end }.write(&file, MAGIC).map_err(failed)?;
-        }
-        file.sync_all().map_err(failed)
+        finish_new(&file, seq, end, Whole::of(count, seq, end)).map_err(failed)
     }
 
     /// Goes through the records in the file, and then through those that wait, as if they stood
@@ -612,6 +610,28 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Gives a new file the access rights and the owner of the old one. Whoever could use the store has
+/// to be able to go on. Someone who has asked for the new file gets it even if the owner has to
+/// change.
+pub fn same_rights(old: &File, new: &File, keep_owner: bool) -> io::Result<()> {
+    let (before, mine) = (old.metadata()?, new.metadata()?);
+    if (mine.uid(), mine.gid()) != (before.uid(), before.gid()) {
+        let given = fchown(new, Some(before.uid()), Some(before.gid()));
+        if keep_owner {
+            given?;
+        }
+    }
+    new.set_permissions(before.permissions())
+}
+
+/// Writes the heads of a new file whose log is there already, and brings all of it to the disk.
+pub fn finish_new(file: &File, seq: u64, end: u64, whole: Whole) -> io::Result<()> {
+    for round in 0..2 {
+        Head { round, seq, end, whole: Some(whole) }.write(file, MAGIC)?;
+    }
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -672,7 +692,7 @@ mod tests {
 
     #[test]
     fn only_neighbouring_heads_fit() {
-        let head = |round| Head { round, seq: round, end: LOG + round };
+        let head = |round| Head { round, seq: round, end: LOG + round, whole: None };
         assert_eq!(newest(head(4), head(5)), Some(head(5)));
         assert_eq!(newest(head(6), head(5)), Some(head(6)));
         assert_eq!(newest(head(4), head(7)), None);
