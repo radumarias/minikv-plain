@@ -24,10 +24,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::journal::{Journal, Place, Reader};
 use crate::line::{check_sizes, parse, parse_swap, Line, MAX_LINE, MAX_SWAP};
-use crate::log::Trouble;
+use crate::log::{Moment, Trouble};
 use crate::raft::{Done, Message, Raft, Request, Response, Swap, Swapped};
 use crate::store::Change;
-use crate::wire;
+use crate::wire::{self, Data};
 
 pub const MAX_NODES: usize = 7;
 
@@ -167,7 +167,7 @@ impl Core {
     }
 
     fn run(mut self, incoming: &Receiver<Event>) -> Result<(), Trouble> {
-        self.raft.start(self.now());
+        self.raft.start(self.now(), Moment::now());
         self.work()?;
         let mut looked = self.now();
         let mut told = false;
@@ -184,12 +184,13 @@ impl Core {
             while let Some(event) = next {
                 count += 1;
                 bytes += event.bytes();
-                self.raft.clock(self.now());
+                self.raft.clock(self.now(), Moment::now());
                 self.take_in(event)?;
                 let more = count < EVENTS_AT_ONCE && bytes < BYTES_AT_ONCE;
                 next = if more { incoming.try_recv().ok() } else { None };
             }
-            self.raft.tick(self.now());
+            self.raft.clock(self.now(), Moment::now());
+            self.raft.tick();
             self.work()?;
 
             if self.now() >= looked + 1000 {
@@ -254,7 +255,7 @@ impl Core {
     /// Carries out what `raft` wants, until it wants nothing more.
     fn work(&mut self) -> Result<(), Trouble> {
         loop {
-            let written = self.decide_swaps()?;
+            let written = self.decide()?;
             self.raft.pump();
             let out = self.raft.take();
             if out.is_empty() {
@@ -288,7 +289,7 @@ impl Core {
                     Done::Wrote(first) => Answer::Wrote(first),
                     Done::Swapped(swapped) => Answer::Swapped(swapped),
                     Done::Read => {
-                        Answer::Found(client.keys.iter().map(|key| self.journal.find(key)).collect())
+                        Answer::Found(client.keys.iter().map(|key| self.journal.contents().find(key)).collect())
                     }
                     Done::Retry => Answer::Retry,
                 });
@@ -297,8 +298,8 @@ impl Core {
     }
 
     /// Returns whether it has written something, which has to be synced with the rest.
-    fn decide_swaps(&mut self) -> Result<bool, Trouble> {
-        if !self.raft.has_swaps() {
+    fn decide(&mut self) -> Result<bool, Trouble> {
+        if !self.raft.has_questions() {
             return Ok(false);
         }
         // What came in just before has to be in the journal, so that it knows what there is now.
@@ -306,14 +307,22 @@ impl Core {
         if !records.is_empty() {
             self.journal.write(&records)?;
         }
-        let newest = self.journal.newest();
+        let (contents, reader) = (self.journal.contents(), self.journal.reader());
+        // Only `swap`s need this, and it takes a moment if many writes are under way.
+        let mut newest = None;
         // What the ones that win here leave behind.
         let mut swapped: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
-        self.raft.decide_swaps(|Swap { old, data }| {
-            let Some((key, Some(new))) = wire::decode_change(data) else { return Ok(false) };
+        let any_ends = |after, upto| contents.any_ends(after, upto);
+        self.raft.decide(any_ends, |Swap { old, data }, now| {
+            let Some((Data::Put { key, value: new, .. }, _)) = wire::decode_data(data) else {
+                return Ok(false);
+            };
             let fits = match swapped.get(key) {
                 Some(value) => value == old,
-                None => newest.has(key, old)?,
+                None => match newest.get_or_insert_with(|| contents.newest()).find(key, old, now) {
+                    Some(place) => reader.value(place)? == *old,
+                    None => false,
+                },
             };
             if fits {
                 swapped.insert(key.to_vec(), new.to_vec());
@@ -556,7 +565,7 @@ fn want(line: &[u8]) -> Want {
     if let Some(swap) = parse_swap(line) {
         return match swap {
             Ok([key, old, new]) => {
-                let data = wire::encode_change(key, Some(new));
+                let data = wire::encode_change(&Change { key, value: Some(new), seconds: None });
                 Want::Swap(Swap { old: old.to_vec(), data })
             }
             Err(why) => Want::Nothing(why),
@@ -566,13 +575,10 @@ fn want(line: &[u8]) -> Want {
         return Want::Nothing(TOO_LONG.into());
     }
     match parse(line) {
-        Ok(Line::Change(Change { key, value, seconds: None })) => {
-            Want::Write(wire::encode_change(key, value))
-        }
-        Ok(Line::Change(_)) => Want::Nothing("a node can't take a `ttl` yet".into()),
+        Ok(Line::Change(change)) => Want::Write(wire::encode_change(&change)),
         // What it says of `load` would only confuse here.
         Err(why) if !why.contains("compact") => Want::Nothing(why),
-        _ => Want::Nothing("this is not `put K V`, `swap K OLD NEW`, `del K` or `get K`".into()),
+        _ => Want::Nothing("this is not `put K V`, `put K V ttl SECONDS`, `swap K OLD NEW`, `del K` or `get K`".into()),
     }
 }
 

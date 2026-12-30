@@ -13,6 +13,13 @@
 //!   there. It can only count together with all that stands before it, so whoever wins has really
 //!   replaced that value. A `no` says something about the log too: it leaves when the log up to there
 //!   counts and, as for a `get`, more than half have confirmed the leader.
+//! * **When a key ends** isn't up to anybody's clock alone, or two nodes could say different things.
+//!   The group has a time of its own, and it is what the log says: a `put` with a time brings along
+//!   how late it is, and an entry can say nothing but that. A key has ended when an entry that counts
+//!   says that it is late enough, for everybody and for good. The leader looks at its clock. If a key
+//!   should have ended by now and the log doesn't say so yet, it adds such an entry before it answers
+//!   anything. The time never goes back: a new leader starts from what the log says, or from its own
+//!   clock if that is later, and goes on from there.
 //! * Before a node asks for votes, it asks whether it would get them. So one that was away doesn't
 //!   disturb the others.
 //! * **After `retry` a write can't turn up later**, over one that was answered with `ok` meanwhile.
@@ -29,6 +36,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
+
+use crate::log::Moment;
+use crate::wire::{decode_data, encode_time, is_write, stamp};
 
 /// All times are in milliseconds.
 const BEAT: u64 = 100;
@@ -62,7 +72,7 @@ pub struct Entry {
     pub term: u64,
     /// The number of the last write up to here.
     pub n: u64,
-    /// Empty for the first entry of a leader.
+    /// Empty for the first entry of a leader. `wire` knows what else stands there.
     pub data: Vec<u8>,
 }
 
@@ -168,6 +178,8 @@ struct Meta {
     term: u64,
     n: u64,
     len: u32,
+    /// How late it was in the group.
+    time: Moment,
 }
 
 /// Who wants something of the leader.
@@ -208,9 +220,12 @@ struct Leading {
     next_beat: u64,
     writes: VecDeque<Write>,
     reads: VecDeque<Read>,
-    /// `swap`s that wait for `decide_swaps`, and those that wait for their answer.
-    swaps: Vec<(Vec<Swap>, Asker)>,
+    /// What waits for `decide`, and the `swap`s that wait for their answer.
+    new_reads: Vec<Asker>,
+    new_swaps: Vec<(Vec<Swap>, Asker)>,
     decided: VecDeque<Decided>,
+    /// How late it is.
+    time: Moment,
 }
 
 enum Role {
@@ -257,6 +272,7 @@ pub struct Raft {
     n: usize,
     random: u64,
     now: u64,
+    time: Moment,
 
     // What the records say.
     born: bool,
@@ -300,6 +316,7 @@ impl Raft {
             n,
             random: random | 1,
             now: 0,
+            time: Moment(0),
             born: false,
             known: 0,
             term: 0,
@@ -338,7 +355,7 @@ impl Raft {
                     return Err("an entry is in the wrong place");
                 }
                 self.log.truncate(*index as usize - 1);
-                self.log.push(Meta { term: entry.term, n: entry.n, len: entry.data.len() as u32 });
+                self.push(entry);
                 self.commit = self.commit.max(*commit);
             }
             Record::Commit(commit) => self.commit = self.commit.max(*commit),
@@ -359,8 +376,9 @@ impl Raft {
     }
 
     /// Everything is remembered. The time starts.
-    pub fn start(&mut self, now: u64) {
-        (self.now, self.started) = (now, now);
+    pub fn start(&mut self, now: u64, time: Moment) {
+        self.clock(now, time);
+        self.started = self.now;
         self.synced = self.last_index();
         self.saved_commit = self.commit;
         self.wait_a_bit();
@@ -411,6 +429,20 @@ impl Raft {
 
     fn last_n(&self) -> u64 {
         self.log.last().map_or(0, |meta| meta.n)
+    }
+
+    fn time_at(&self, index: u64) -> Moment {
+        if index == 0 { Moment(0) } else { self.log[index as usize - 1].time }
+    }
+
+    fn last_time(&self) -> Moment {
+        self.time_at(self.last_index())
+    }
+
+    fn push(&mut self, entry: &Entry) {
+        let time = decode_data(&entry.data).and_then(|(_, time)| time).unwrap_or_default();
+        let time = time.max(self.last_time());
+        self.log.push(Meta { term: entry.term, n: entry.n, len: entry.data.len() as u32, time });
     }
 
     fn last(&self) -> Last {
@@ -507,8 +539,11 @@ impl Raft {
             for read in leading.reads {
                 self.answer_read(read.from, None);
             }
+            for from in leading.new_reads {
+                self.answer_read(from, None);
+            }
             let decided = leading.decided.into_iter().map(|decided| decided.from);
-            for from in leading.swaps.into_iter().map(|(_, from)| from).chain(decided) {
+            for from in leading.new_swaps.into_iter().map(|(_, from)| from).chain(decided) {
                 self.answer_swap(from, None);
             }
             self.be_patient();
@@ -567,7 +602,8 @@ impl Raft {
             (peer.next, peer.same, peer.round) = (start, 0, 0);
             (peer.sent, peer.not_ready, peer.heard) = (false, false, self.now);
         }
-        self.role = Role::Leader(Leading { start, next_beat: self.now, ..Leading::default() });
+        let (next_beat, time) = (self.now, self.time.max(self.last_time()));
+        self.role = Role::Leader(Leading { start, next_beat, time, ..Leading::default() });
         self.leader = Some(self.me);
         self.add(self.term, Vec::new());
     }
@@ -599,13 +635,13 @@ impl Raft {
 
     /// Adds an entry of its own, or as a follower one of the leader.
     fn add(&mut self, term: u64, data: Vec<u8>) {
-        let n = self.last_n() + !data.is_empty() as u64;
+        let n = self.last_n() + is_write(&data) as u64;
         self.put(self.last_index() + 1, Entry { term, n, data });
     }
 
     fn put(&mut self, index: u64, entry: Entry) {
         self.log.truncate(index as usize - 1);
-        self.log.push(Meta { term: entry.term, n: entry.n, len: entry.data.len() as u32 });
+        self.push(&entry);
         self.saved_commit = self.commit;
         self.save(Record::Entry { index, commit: self.commit, entry });
     }
@@ -814,10 +850,9 @@ impl Raft {
         self.ask(client, to, came + TICKET_IS_OVER, |id| Request::Write { id, term, ticket, data });
     }
 
-    /// If this node leads, `decide_swaps` has to follow.
     pub fn swap(&mut self, client: u64, swaps: Vec<Swap>) {
         if let Role::Leader(leading) = &mut self.role {
-            return leading.swaps.push((swaps, Asker::Client(client)));
+            return leading.new_swaps.push((swaps, Asker::Client(client)));
         }
         let (Some(to), Some((ticket, came))) = (self.leader, self.ticket) else {
             return self.done(client, Done::Retry);
@@ -827,8 +862,8 @@ impl Raft {
     }
 
     pub fn read(&mut self, client: u64) {
-        if self.leads() {
-            return self.want_read(Asker::Client(client));
+        if let Role::Leader(leading) = &mut self.role {
+            return leading.new_reads.push(Asker::Client(client));
         }
         let Some(to) = self.leader else {
             return self.done(client, Done::Retry);
@@ -858,7 +893,9 @@ impl Raft {
 
     fn propose(&mut self, data: Vec<Vec<u8>>, from: Asker) {
         let first = self.last_n() + 1;
-        for data in data {
+        let time = self.leading_time();
+        for mut data in data {
+            stamp(&mut data, time);
             self.add(self.term, data);
         }
         let index = self.last_index();
@@ -867,9 +904,18 @@ impl Raft {
         }
     }
 
-    pub fn has_swaps(&self) -> bool {
-        matches!(&self.role, Role::Leader(leading) if !leading.swaps.is_empty())
-            && self.out.fatal.is_none()
+    /// Whether this node leads and has something for `decide`.
+    pub fn has_questions(&self) -> bool {
+        let Role::Leader(leading) = &self.role else { return false };
+        let some = !leading.new_reads.is_empty() || !leading.new_swaps.is_empty();
+        some && self.out.fatal.is_none()
+    }
+
+    fn leading_time(&self) -> Moment {
+        match &self.role {
+            Role::Leader(leading) => leading.time,
+            _ => Moment(0),
+        }
     }
 
     /// The records so far, if they have to be written before the rest of the output.
@@ -877,15 +923,31 @@ impl Raft {
         std::mem::take(&mut self.out.records)
     }
 
-    /// Decides the `swap`s that have come in. `fits` says whether a key has the old value after all
-    /// entries of the log, the ones that don't count yet too, and after the `swap`s for which it
-    /// has said yes here.
-    pub fn decide_swaps<E>(&mut self, mut fits: impl FnMut(&Swap) -> Result<bool, E>) -> Result<(), E> {
+    /// Decides what the `get`s and `swap`s that have come in are about. The records so far have to be
+    /// taken before.
+    ///
+    /// * `any_ends` says whether any key ends after the first moment and not after the second one,
+    /// * `fits` whether a key has the old value, at the moment that it is given. This is after all
+    ///   entries of the log, the ones that don't count yet too, and after the `swap`s for which it
+    ///   has said yes here.
+    pub fn decide<E>(
+        &mut self,
+        any_ends: impl Fn(Moment, Moment) -> bool,
+        mut fits: impl FnMut(&Swap, Moment) -> Result<bool, E>,
+    ) -> Result<(), E> {
         let Role::Leader(leading) = &mut self.role else { return Ok(()) };
-        for (swaps, from) in std::mem::take(&mut leading.swaps) {
+        let time = leading.time;
+        let reads = std::mem::take(&mut leading.new_reads);
+        let swaps = std::mem::take(&mut leading.new_swaps);
+        if any_ends(self.last_time(), time) {
+            self.add(self.term, encode_time(time));
+        }
+        // A key can also have ended with an entry that doesn't count yet.
+        let new_end = any_ends(self.time_at(self.commit), time).then(|| self.last_index());
+        for (swaps, from) in swaps {
             let mut swapped = Vec::with_capacity(swaps.len());
             for swap in swaps {
-                swapped.push(if fits(&swap)? {
+                swapped.push(if fits(&swap, self.last_time())? {
                     self.add(self.term, swap.data);
                     Some(self.last_n())
                 } else {
@@ -901,16 +963,14 @@ impl Raft {
                 leading.decided.push_back(Decided { index, round, swapped, from });
             }
         }
-        Ok(())
-    }
-
-    fn want_read(&mut self, from: Asker) {
         if let Role::Leader(leading) = &mut self.role {
             // Only what this leader has written itself says how far the log counts.
-            let index = self.commit.max(leading.start);
-            leading.reads.push_back(Read { index, round: leading.round + 1, from });
-            leading.hurry = true;
+            let index = self.commit.max(leading.start).max(new_end.unwrap_or(0));
+            let round = leading.round + 1;
+            leading.hurry |= !reads.is_empty();
+            leading.reads.extend(reads.into_iter().map(|from| Read { index, round, from }));
         }
+        Ok(())
     }
 
     fn answer_write(&mut self, from: Asker, first: Option<u64>) {
@@ -979,15 +1039,17 @@ impl Raft {
                 Response::Write { id, first: None }
             }
             Request::Read { id, term } => {
-                if self.leads() && term == self.term {
-                    return self.want_read(Asker::Node { conn, id });
+                if term == self.term {
+                    if let Role::Leader(leading) = &mut self.role {
+                        return leading.new_reads.push(Asker::Node { conn, id });
+                    }
                 }
                 Response::Read { id, index: None }
             }
             Request::Swap { id, term, ticket, swaps } => {
                 if term == self.term && self.now <= ticket + TICKET {
                     if let Role::Leader(leading) = &mut self.role {
-                        return leading.swaps.push((swaps, Asker::Node { conn, id }));
+                        return leading.new_swaps.push((swaps, Asker::Node { conn, id }));
                     }
                 }
                 Response::Swap { id, swapped: None }
@@ -1080,14 +1142,22 @@ impl Raft {
         }
     }
 
-    /// Has to be called before anything that happens, because tickets are looked at then.
-    pub fn clock(&mut self, now: u64) {
-        self.now = self.now.max(now);
+    /// Has to be called before anything that happens, because tickets are looked at then. `now` never
+    /// goes back and has nothing to do with the clocks of the others. `time` is what the clock of the
+    /// computer says, and somebody may set it.
+    pub fn clock(&mut self, now: u64, time: Moment) {
+        let passed = now.saturating_sub(self.now);
+        self.now += passed;
+        self.time = time;
+        if let Role::Leader(leading) = &mut self.role {
+            // It goes on even if the clock is behind the group or was set back.
+            leading.time = Moment(leading.time.0.saturating_add(passed * 1000)).max(time);
+        }
     }
 
-    /// Goes on in time. What has already come from others has to be told before.
-    pub fn tick(&mut self, now: u64) {
-        self.clock(now);
+    /// Does what is due by the time that `clock` was told. What has already come from others has to
+    /// be told before.
+    pub fn tick(&mut self) {
         let now = self.now;
         if !self.born {
             self.look_around();

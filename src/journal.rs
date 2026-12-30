@@ -20,10 +20,13 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::log::{self, *};
+use crate::log::{
+    self, check, damaged, decode_record, encode_record, failed, open_dir, sync_parents, Head, Magic,
+    Moment, Result, Trouble, LOG, RECORD,
+};
 use crate::raft::{Entry, Record};
 use crate::store;
-use crate::wire::{change_len, decode_change, put_numbers, Bytes};
+use crate::wire::{decode_data, put_len, put_numbers, Bytes, Data};
 
 const DB: &str = "node.db";
 const NEW: &str = "node.db.new";
@@ -83,7 +86,7 @@ fn decode(key: &[u8], value: &[u8]) -> Option<Record> {
         }
         ENTRY => {
             let (index, commit, term, n) = (b.u64()?, b.u64()?, b.u64()?, b.u64()?);
-            let good = value.is_empty() || decode_change(value).is_some();
+            let good = value.is_empty() || decode_data(value).is_some();
             let entry = good.then(|| Entry { term, n, data: value.to_vec() })?;
             Record::Entry { index, commit, entry }
         }
@@ -98,32 +101,87 @@ fn decode(key: &[u8], value: &[u8]) -> Option<Record> {
 /// Where the record of an entry is in the file.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
-    index: u64,
+    pub index: u64,
     at: u64,
     len: u32,
 }
 
+/// The length of the record of an entry.
+pub fn entry_len(data: usize) -> usize {
+    RECORD + ENTRY_KEY + data
+}
+
+/// Where the value of a key is, and when the key ends.
+#[derive(Clone, Copy)]
+struct Value {
+    index: u64,
+    ends: Option<Moment>,
+}
+
+impl Value {
+    fn is_there(&self, now: Moment) -> bool {
+        self.ends.is_none_or(|ends| now < ends)
+    }
+}
+
+/// What an entry does, as far as it has to be known in memory.
+#[derive(Default)]
+struct Effect {
+    /// The key that it changes, and whether that has a value then.
+    key: Option<(Vec<u8>, Option<Value>)>,
+    time: Option<Moment>,
+}
+
+impl Effect {
+    fn of(index: u64, data: &[u8]) -> Effect {
+        match decode_data(data) {
+            Some((Data::Put { key, ends, .. }, time)) => {
+                Effect { key: Some((key.to_vec(), Some(Value { index, ends }))), time }
+            }
+            Some((Data::Del { key }, time)) => Effect { key: Some((key.to_vec(), None)), time },
+            Some((Data::Time, time)) => Effect { key: None, time },
+            None => Effect::default(),
+        }
+    }
+
+    fn value(&self) -> Option<Value> {
+        self.key.as_ref().and_then(|(_, value)| *value)
+    }
+}
+
+/// How many keys that have ended are thrown away at once, so that it never takes long.
+const CLEAN_AT_ONCE: usize = 1000;
+
 /// Where the entries are, and which keys there are after those that count.
 #[derive(Default)]
-struct Contents {
+pub struct Contents {
     places: Vec<(u64, u32)>,
-    /// So many entries count, and `keys` has the last entry of each key among them.
+    /// So many entries count, and `keys` has the last value of each key among them. So late it was
+    /// in the group then. A key that has ended by that time is gone, even if it is still in here.
     counted: u64,
-    keys: BTreeMap<Vec<u8>, u64>,
-    /// For the entries behind: their key, if they have one, and whether it gets a value.
-    waiting: VecDeque<Option<(Vec<u8>, bool)>>,
+    time: Moment,
+    keys: BTreeMap<Vec<u8>, Value>,
+    /// What the entries behind will do.
+    waiting: VecDeque<Effect>,
+    /// The keys that end, those behind too: when, and which entry says so.
+    ends: BTreeMap<(Moment, u64), Vec<u8>>,
 }
 
 impl Contents {
     /// `Raft` has checked that the record fits.
-    fn note(&mut self, record: &Record, at: u64, len: usize) {
+    pub fn note(&mut self, record: &Record, at: u64, len: usize) {
         match record {
             Record::Entry { index, commit, entry } => {
                 self.places.truncate(*index as usize - 1);
-                self.waiting.truncate((*index - 1 - self.counted) as usize);
+                for old in self.waiting.drain((*index - 1 - self.counted) as usize..) {
+                    forget(&mut self.ends, old.value());
+                }
                 self.places.push((at, len as u32));
-                let change = decode_change(&entry.data);
-                self.waiting.push_back(change.map(|(key, value)| (key.to_vec(), value.is_some())));
+                let effect = Effect::of(*index, &entry.data);
+                if let Some((key, Some(Value { index, ends: Some(ends) }))) = &effect.key {
+                    self.ends.insert((*ends, *index), key.clone());
+                }
+                self.waiting.push_back(effect);
                 self.count(*commit);
             }
             Record::Commit(commit) => self.count(*commit),
@@ -131,16 +189,45 @@ impl Contents {
         }
     }
 
-    fn count(&mut self, commit: u64) {
+    pub fn count(&mut self, commit: u64) {
         while self.counted < commit {
-            let Some(change) = self.waiting.pop_front() else { return };
+            let Some(Effect { key, time }) = self.waiting.pop_front() else { break };
             self.counted += 1;
-            match change {
-                Some((key, true)) => drop(self.keys.insert(key, self.counted)),
-                Some((key, false)) => drop(self.keys.remove(&key)),
-                None => {}
+            self.time = self.time.max(time.unwrap_or_default());
+            let Some((key, value)) = key else { continue };
+            let old = match value {
+                Some(value) => self.keys.insert(key, value),
+                None => self.keys.remove(&key),
+            };
+            forget(&mut self.ends, old);
+        }
+        for _ in 0..CLEAN_AT_ONCE {
+            let Some(first) = self.ends.first_entry() else { return };
+            if first.key().0 > self.time {
+                return;
+            }
+            let ((_, index), key) = first.remove_entry();
+            if self.keys.get(&key).is_some_and(|value| value.index == index) {
+                self.keys.remove(&key);
             }
         }
+    }
+
+    /// Where the value of a key is, after all entries that count.
+    pub fn find(&self, key: &[u8]) -> Option<Place> {
+        let value = self.keys.get(key).filter(|value| value.is_there(self.time))?;
+        Some(self.place(value.index))
+    }
+
+    /// Whether a key ends after the first moment and not after the second one. Those that only an
+    /// entry behind has replaced are among them.
+    pub fn any_ends(&self, after: Moment, upto: Moment) -> bool {
+        after < upto && self.ends.range((after, u64::MAX)..=(upto, u64::MAX)).next().is_some()
+    }
+
+    pub fn newest(&self) -> Newest<'_> {
+        let behind = self.waiting.iter().filter_map(|effect| effect.key.as_ref());
+        Newest { contents: self, behind: behind.map(|(key, value)| (&key[..], *value)).collect() }
     }
 
     fn place(&self, index: u64) -> Place {
@@ -149,22 +236,29 @@ impl Contents {
     }
 }
 
+fn forget(ends: &mut BTreeMap<(Moment, u64), Vec<u8>>, value: Option<Value>) {
+    if let Some(Value { index, ends: Some(at) }) = value {
+        ends.remove(&(at, index));
+    }
+}
+
 /// What the keys have after all entries, those that don't count yet too.
 pub struct Newest<'a> {
-    journal: &'a Journal,
-    /// Where the last value of a key among those is, or none if the key was taken away.
-    behind: HashMap<&'a [u8], Option<Place>>,
+    contents: &'a Contents,
+    /// What the ones behind do to their keys.
+    behind: HashMap<&'a [u8], Option<Value>>,
 }
 
 impl Newest<'_> {
-    pub fn has(&self, key: &[u8], value: &[u8]) -> Result<bool> {
-        let place = self.behind.get(key).copied().unwrap_or_else(|| self.journal.find(key));
-        // Nobody has to read a long value to see that a short one is another.
-        let len = RECORD + ENTRY_KEY + change_len(key, value);
-        match place {
-            Some(place) if place.len as usize == len => Ok(self.journal.reader.value(place)? == value),
-            _ => Ok(false),
-        }
+    /// Where the value is, if a key can have this one. `now` is how late it is after all entries.
+    /// So nobody has to read a long value to see that a short one is another.
+    pub fn find(&self, key: &[u8], value: &[u8], now: Moment) -> Option<Place> {
+        let found = self.behind.get(key).copied();
+        let found = found.unwrap_or_else(|| self.contents.keys.get(key).copied());
+        let found = found.filter(|found| found.is_there(now))?;
+        let place = self.contents.place(found.index);
+        let len = entry_len(put_len(key, value, found.ends.is_some()));
+        (place.len as usize == len).then_some(place)
     }
 }
 
@@ -189,7 +283,10 @@ impl Reader {
 
     pub fn value(&self, place: Place) -> Result<Vec<u8>> {
         let mut data = self.entry(place)?.data;
-        let value = decode_change(&data).and_then(|(_, value)| value).map_or(0, <[u8]>::len);
+        let value = match decode_data(&data) {
+            Some((Data::Put { value, .. }, _)) => value.len(),
+            _ => 0,
+        };
         Ok(data.split_off(data.len() - value))
     }
 }
@@ -275,18 +372,24 @@ pub fn read_stopped(dir: &Path) -> Result<Stopped> {
     Ok(Stopped { reader, contents })
 }
 
+/// No one else can say how late it is now, so the clock of this computer has to do.
 impl Stopped {
+    fn now(&self) -> Moment {
+        Moment::now().max(self.contents.time)
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let index = self.contents.keys.get(key);
-        index.map(|&index| self.reader.value(self.contents.place(index))).transpose()
+        let value = self.contents.keys.get(key).filter(|value| value.is_there(self.now()));
+        value.map(|value| self.reader.value(self.contents.place(value.index))).transpose()
     }
 
     pub fn each<E: From<Trouble>>(
         &self,
         mut visit: impl FnMut(&[u8], &[u8]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        for (key, &index) in &self.contents.keys {
-            visit(key, &self.reader.value(self.contents.place(index))?)?;
+        let now = self.now();
+        for (key, value) in self.contents.keys.iter().filter(|(_, value)| value.is_there(now)) {
+            visit(key, &self.reader.value(self.contents.place(value.index))?)?;
         }
         Ok(())
     }
@@ -383,7 +486,7 @@ impl Journal {
             self.seq += 1;
             let (key, value) = encode(record);
             let start = bytes.len();
-            let value = Some(Value { bytes: value, ends: None });
+            let value = Some(log::Value { bytes: value, ends: None });
             encode_record(&mut bytes, self.seq, &key, value, false);
             self.contents.note(record, self.end + start as u64, bytes.len() - start);
         }
@@ -425,18 +528,8 @@ impl Journal {
         self.reader.entry(self.contents.place(index))
     }
 
-    /// Where the value of a key is, after all entries that count.
-    pub fn find(&self, key: &[u8]) -> Option<Place> {
-        self.contents.keys.get(key).map(|&index| self.contents.place(index))
-    }
-
-    pub fn newest(&self) -> Newest<'_> {
-        let behind = self.contents.waiting.iter().zip(self.contents.counted + 1..);
-        let behind = behind.filter_map(|(change, index)| {
-            let (key, there) = change.as_ref()?;
-            Some((&key[..], there.then(|| self.contents.place(index))))
-        });
-        Newest { journal: self, behind: behind.collect() }
+    pub fn contents(&self) -> &Contents {
+        &self.contents
     }
 
     pub fn reader(&self) -> Reader {
@@ -450,7 +543,7 @@ impl Journal {
 
 fn make(new: &Path, (me, n): (u8, u8)) -> Result<()> {
     let mut first = Vec::new();
-    encode_record(&mut first, 1, &[GROUP, me, n], Some(Value { bytes: b"", ends: None }), false);
+    encode_record(&mut first, 1, &[GROUP, me, n], Some(log::Value { bytes: b"", ends: None }), false);
     let file = File::create(new).map_err(failed("make", new))?;
     let end = LOG + first.len() as u64;
     file.write_all_at(&first, LOG)
@@ -481,14 +574,26 @@ fn lock_for_good(file: &File, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::encode_change;
+    use crate::log::HEAD;
+    use crate::store::Change;
+    use crate::wire::{encode_change, encode_time, stamp};
 
     fn entry(index: u64, term: u64, commit: u64, change: Vec<u8>) -> Record {
         Record::Entry { index, commit, entry: Entry { term, n: index, data: change } }
     }
 
     fn put(key: &str, value: &str) -> Vec<u8> {
-        encode_change(key.as_bytes(), Some(value.as_bytes()))
+        change(key, Some(value), None)
+    }
+
+    fn change(key: &str, value: Option<&str>, seconds: Option<u64>) -> Vec<u8> {
+        let value = value.map(str::as_bytes);
+        encode_change(&Change { key: key.as_bytes(), value, seconds })
+    }
+
+    fn has(journal: &Journal, key: &str, value: &str, now: Moment) -> bool {
+        let place = journal.contents().newest().find(key.as_bytes(), value.as_bytes(), now);
+        place.is_some_and(|place| journal.reader().value(place).unwrap() == value.as_bytes())
     }
 
     fn open(dir: &Path) -> (Journal, Vec<Record>) {
@@ -515,21 +620,20 @@ mod tests {
             entry(3, 1, 1, put("b", "wrong")),
             entry(4, 1, 2, put("a", "wrong")),
             entry(3, 2, 2, put("c", "3")),
-            entry(4, 2, 2, encode_change(b"a", None)),
+            entry(4, 2, 2, change("a", None, None)),
         ];
         journal.write(&written).unwrap();
         journal.sync().unwrap();
         let look = |journal: &Journal| {
             ["a", "b", "c"].map(|key| {
-                let place = journal.find(key.as_bytes())?;
+                let place = journal.contents().find(key.as_bytes())?;
                 Some(String::from_utf8(journal.reader().value(place).unwrap()).unwrap())
             })
         };
         assert_eq!(look(&journal), [Some("1".into()), None, None]);
         let newest = |journal: &Journal| {
-            let newest = journal.newest();
             [("a", "1"), ("b", "wrong"), ("c", "3"), ("c", "4"), ("c", ""), ("d", "")]
-                .map(|(key, value)| newest.has(key.as_bytes(), value.as_bytes()).unwrap())
+                .map(|(key, value)| has(journal, key, value, Moment(0)))
         };
         assert_eq!(newest(&journal), [false, false, true, false, false, false]);
         journal.count(4);
@@ -547,6 +651,62 @@ mod tests {
         let stopped = read_stopped(tmp.path()).unwrap();
         assert_eq!(stopped.get(b"c").unwrap(), Some(b"3".to_vec()));
         assert_eq!(stopped.get(b"b").unwrap(), None);
+    }
+
+    #[test]
+    fn keys_end_when_the_log_says_that_it_is_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut journal, _) = open(tmp.path());
+        const SECOND: u64 = 1_000_000;
+        let put_for = |key, seconds, at| {
+            let mut data = change(key, Some("1"), Some(seconds));
+            stamp(&mut data, Moment(at));
+            data
+        };
+        let there = |journal: &Journal| {
+            ["a", "b", "c", "d"].map(|key| journal.contents().find(key.as_bytes()).is_some())
+        };
+        let any = |journal: &Journal, after, upto| {
+            journal.contents().any_ends(Moment(after), Moment(upto))
+        };
+        let first = [
+            Record::Born { term: 1, spent: false, floor: (0, 0) },
+            entry(1, 1, 0, put_for("a", 2, 0)),
+            entry(2, 1, 0, put_for("b", 2, 1)),
+            entry(3, 1, 0, put_for("c", 9, 1)),
+            entry(4, 1, 0, put("b", "for good")),
+            entry(5, 1, 0, put_for("d", 1, 2)),
+            entry(6, 1, 0, encode_time(Moment(8 * SECOND))),
+        ];
+        journal.write(&first).unwrap();
+        // Nothing counts yet, but all of it is known.
+        assert_eq!(there(&journal), [false; 4]);
+        assert!(any(&journal, 0, SECOND + 2) && !any(&journal, 0, SECOND + 1));
+        assert!(has(&journal, "a", "1", Moment(2 * SECOND - 1)));
+        assert!(!has(&journal, "a", "1", Moment(2 * SECOND)));
+        journal.count(5);
+        assert_eq!(there(&journal), [true; 4]);
+        // The end of what `b` had before is forgotten.
+        assert!(any(&journal, SECOND + 2, 2 * SECOND) && !any(&journal, 2 * SECOND, 9 * SECOND));
+
+        // Another leader has put something else in place of the last one.
+        let second = [entry(6, 2, 5, put_for("a", 5, SECOND)), entry(7, 2, 5, encode_time(Moment(3 * SECOND)))];
+        journal.write(&second).unwrap();
+        assert_eq!(there(&journal), [true; 4]);
+        journal.count(6);
+        assert_eq!(there(&journal), [true, true, true, true]);
+        journal.count(7);
+        assert_eq!(there(&journal), [true, true, true, false]);
+        assert!(any(&journal, 3 * SECOND, 6 * SECOND) && !any(&journal, 3 * SECOND, 6 * SECOND - 1));
+        journal.write(&[Record::Commit(7)]).unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+        let (journal, _) = open(tmp.path());
+        assert_eq!(there(&journal), [true, true, true, false]);
+        drop(journal);
+        // By the clock of this computer it is much later.
+        let stopped = read_stopped(tmp.path()).unwrap();
+        assert_eq!(["a", "b", "c", "d"].map(|key| stopped.get(key.as_bytes()).unwrap().is_some()), [false, true, false, false]);
     }
 
     /// What can be on the disk when the power goes during a write, state by state.

@@ -6,8 +6,9 @@
 use std::io::{self, ErrorKind, Read};
 
 use crate::crc::crc64;
-use crate::log::{MAX_DATA, MAX_KEY, MAX_VALUE};
+use crate::log::{Moment, MAX_DATA, MAX_KEY, MAX_VALUE};
 use crate::raft::{Entry, Last, Request, Response, Swap};
+use crate::store::Change;
 
 /// Longer than any frame that a node sends.
 const MAX_FRAME: usize = 8 << 20;
@@ -16,32 +17,82 @@ const MAX_FRAME: usize = 8 << 20;
 
 const PUT: u8 = 1;
 const DEL: u8 = 2;
+/// A `put` with a time. Behind the key stand the time of the group when it was carried out, which
+/// only the leader can say, and for how many seconds the key stays.
+const PUT_FOR: u8 = 3;
+/// No change to a key. It only says how late it is.
+const TIME: u8 = 4;
 
-pub fn change_len(key: &[u8], value: &[u8]) -> usize {
-    3 + key.len() + value.len()
+/// What stands in an entry that isn't empty.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Data<'a> {
+    Put { key: &'a [u8], value: &'a [u8], ends: Option<Moment> },
+    Del { key: &'a [u8] },
+    Time,
 }
 
-/// A change as it stands in an entry.
-pub fn encode_change(key: &[u8], value: Option<&[u8]>) -> Vec<u8> {
-    let mut b = Vec::with_capacity(change_len(key, value.unwrap_or_default()));
-    b.push(if value.is_some() { PUT } else { DEL });
+/// The length of a `put`.
+pub fn put_len(key: &[u8], value: &[u8], ends: bool) -> usize {
+    3 + key.len() + if ends { 16 } else { 0 } + value.len()
+}
+
+/// A change as it stands in an entry. One with a time has to be stamped before it gets there.
+pub fn encode_change(Change { key, value, seconds }: &Change) -> Vec<u8> {
+    let mut b = Vec::with_capacity(put_len(key, value.unwrap_or_default(), seconds.is_some()));
+    b.push(match (value, seconds) {
+        (None, _) => DEL,
+        (_, None) => PUT,
+        (_, Some(_)) => PUT_FOR,
+    });
     b.extend((key.len() as u16).to_le_bytes());
-    b.extend(key);
+    b.extend(*key);
+    if let Some(seconds) = seconds {
+        put_numbers(&mut b, &[0, *seconds]);
+    }
     b.extend(value.unwrap_or_default());
     b
 }
 
-/// The key, and the value unless it is taken away.
-pub fn decode_change(data: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+pub fn encode_time(time: Moment) -> Vec<u8> {
+    let mut b = vec![TIME];
+    put_numbers(&mut b, &[time.0]);
+    b
+}
+
+/// Says when a change is carried out, if that matters for it.
+pub fn stamp(data: &mut [u8], time: Moment) {
+    if let [PUT_FOR, a, b, rest @ ..] = data {
+        let key = u16::from_le_bytes([*a, *b]) as usize;
+        rest[key..key + 8].copy_from_slice(&time.0.to_le_bytes());
+    }
+}
+
+/// What stands there, and how late it was in the group, if it says so.
+pub fn decode_data(data: &[u8]) -> Option<(Data<'_>, Option<Moment>)> {
     let mut b = Bytes(data);
-    let (what, len) = (b.u8()?, u16::from_le_bytes(b.array()?) as usize);
+    let what = b.u8()?;
+    if what == TIME {
+        let time = b.u64()?;
+        return b.0.is_empty().then_some((Data::Time, Some(Moment(time))));
+    }
+    let len = u16::from_le_bytes(b.array()?) as usize;
     let key = b.take(len)?;
+    let (mut time, mut ends) = (None, None);
+    if what == PUT_FOR {
+        let (now, seconds) = (Moment(b.u64()?), b.u64()?);
+        (time, ends) = (Some(now), Some(now.plus_seconds(seconds)));
+    }
     let good = (1..=MAX_KEY).contains(&len) && b.0.len() <= MAX_VALUE;
     match what {
-        PUT if good => Some((key, Some(b.0))),
-        DEL if good && b.0.is_empty() => Some((key, None)),
+        PUT | PUT_FOR if good => Some((Data::Put { key, value: b.0, ends }, time)),
+        DEL if good && b.0.is_empty() => Some((Data::Del { key }, None)),
         _ => None,
     }
+}
+
+/// Whether an entry has a number of its own.
+pub fn is_write(data: &[u8]) -> bool {
+    !matches!(data, [] | [TIME, ..])
 }
 
 // ---------------------------------------------------------------- bytes
@@ -76,16 +127,16 @@ impl<'a> Bytes<'a> {
         Some((self.u64()?, self.u64()?))
     }
 
-    fn change(&mut self) -> Option<Vec<u8>> {
+    fn data(&mut self) -> Option<Vec<u8>> {
         let len = u32::from_le_bytes(self.array()?) as usize;
         let data = self.take(len)?;
-        (len <= MAX_DATA && decode_change(data).is_some()).then(|| data.to_vec())
+        (len <= MAX_DATA && decode_data(data).is_some()).then(|| data.to_vec())
     }
 
     fn swap(&mut self) -> Option<Swap> {
         let len = u32::from_le_bytes(self.array()?) as usize;
         let old = self.take(len)?.to_vec();
-        let data = self.change()?;
+        let data = self.data()?;
         (len <= MAX_VALUE && data[0] == PUT).then_some(Swap { old, data })
     }
 
@@ -194,7 +245,7 @@ pub fn decode_request(b: &[u8]) -> Option<Request> {
             while !b.0.is_empty() {
                 let (term, n) = (b.u64()?, b.u64()?);
                 let empty = b.0.starts_with(&[0; 4]);
-                let data = if empty { b.take(4).map(|_| Vec::new())? } else { b.change()? };
+                let data = if empty { b.take(4).map(|_| Vec::new())? } else { b.data()? };
                 entries.push(Entry { term, n, data });
             }
             Request::Append { term, round, prev, commit, ticket, known, entries }
@@ -203,7 +254,7 @@ pub fn decode_request(b: &[u8]) -> Option<Request> {
             let (id, term, ticket) = (b.u64()?, b.u64()?, b.u64()?);
             let mut data = Vec::new();
             while !b.0.is_empty() {
-                data.push(b.change()?);
+                data.push(b.data().filter(|data| is_write(data))?);
             }
             Request::Write { id, term, ticket, data }
         }
@@ -293,13 +344,26 @@ mod tests {
 
     #[test]
     fn everything_comes_back_as_it_was() {
-        let put = encode_change(b"k", Some(b"v v"));
-        let del = encode_change(b"kk", None);
-        assert_eq!(decode_change(&put), Some((&b"k"[..], Some(&b"v v"[..]))));
-        assert_eq!(decode_change(&del), Some((&b"kk"[..], None)));
+        let change = |key, value, seconds| encode_change(&Change { key, value, seconds });
+        let put = change(b"k", Some(b"v v"), None);
+        let del = change(b"kk", None, None);
+        let mut put_for = change(b"kk", Some(b"v"), Some(3));
+        stamp(&mut put_for, Moment(5));
+        let time = encode_time(Moment(7));
+        let is_put = |key, value, ends| Data::Put { key, value, ends };
+        assert_eq!(decode_data(&put), Some((is_put(b"k", b"v v", None), None)));
+        assert_eq!(decode_data(&del), Some((Data::Del { key: b"kk" }, None)));
+        let ends = Some(Moment(3_000_005));
+        assert_eq!(decode_data(&put_for), Some((is_put(b"kk", b"v", ends), Some(Moment(5)))));
+        assert_eq!(decode_data(&time), Some((Data::Time, Some(Moment(7)))));
+        assert_eq!(put.len(), put_len(b"k", b"v v", false));
+        assert_eq!(put_for.len(), put_len(b"kk", b"v", true));
+        for (data, writes) in [(&put, true), (&put_for, true), (&del, true), (&time, false)] {
+            assert_eq!(is_write(data), writes);
+        }
         let swap = |old: &[u8], data: &Vec<u8>| Swap { old: old.to_vec(), data: data.clone() };
         let entry = |n, data: &[u8]| Entry { term: 7, n, data: data.to_vec() };
-        let entries = vec![entry(1, &put), entry(1, b""), entry(2, &del)];
+        let entries = vec![entry(1, &put), entry(1, b""), entry(2, &del), entry(3, &put_for), entry(3, &time)];
         let append = |entries| Request::Append {
             term: 1, round: 2, prev: (3, 4), commit: 5, ticket: 6, known: 7, entries,
         };
@@ -309,7 +373,7 @@ mod tests {
             append(vec![]),
             append(entries),
             Request::Swap { id: 1, term: 2, ticket: 3, swaps: vec![swap(b"", &put), swap(b"o", &put)] },
-            Request::Write { id: 1, term: 2, ticket: 3, data: vec![put, del] },
+            Request::Write { id: 1, term: 2, ticket: 3, data: vec![put, del, put_for] },
             Request::Read { id: 1, term: 2 },
         ] {
             let b = read_frame(&mut &encode_request(&request)[..]).unwrap();
@@ -347,9 +411,11 @@ mod tests {
             bad[at] ^= 0x40;
             assert!(read_frame(&mut &bad[..]).is_err(), "byte {at}");
         }
-        assert_eq!(decode_change(b""), None);
-        assert_eq!(decode_change(&[PUT, 0, 0]), None);
-        assert_eq!(decode_change(&[DEL, 1, 0, b'a', b'b']), None);
-        assert_eq!(decode_change(&[9, 1, 0, b'a']), None);
+        for bad in [
+            &b""[..], &[PUT, 0, 0], &[DEL, 1, 0, b'a', b'b'], &[9, 1, 0, b'a'], &[TIME, 1],
+            &[PUT_FOR, 1, 0, b'a', 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        ] {
+            assert_eq!(decode_data(bad), None);
+        }
     }
 }

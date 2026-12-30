@@ -41,7 +41,7 @@ pub fn damaged(path: &Path, why: impl Display) -> Trouble {
 }
 
 /// A moment by the clock of the system, in microseconds since 1970.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Moment(pub u64);
 
 impl Moment {
