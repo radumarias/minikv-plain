@@ -396,6 +396,13 @@ impl Stopped {
 }
 
 impl Stopped {
+    /// How many keys there are that start with this.
+    pub fn count(&self, prefix: &[u8]) -> usize {
+        let now = self.now();
+        let keys = self.contents.keys.iter();
+        keys.filter(|(key, value)| key.starts_with(prefix) && value.is_there(now)).count()
+    }
+
     /// The number of the last write that counts.
     pub fn last_n(&self) -> Result<u64> {
         match self.contents.counted {

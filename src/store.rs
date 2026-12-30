@@ -189,6 +189,19 @@ pub fn scan(dir: &Path) -> Result<Scan> {
     Ok(Scan { path: dir.join(DB), file: file.map(|(file, _)| file), index })
 }
 
+/// How many keys there are that start with this.
+pub fn count(dir: &Path, prefix: &[u8]) -> Result<usize> {
+    let mut index = Index::new();
+    read_store(dir, |record| {
+        if record.key.starts_with(prefix) {
+            note(&mut index, &record);
+        }
+        Ok(())
+    })?;
+    drop_ended(&mut index);
+    Ok(index.len())
+}
+
 impl Scan {
     pub fn each<E: From<Trouble>>(
         &self,

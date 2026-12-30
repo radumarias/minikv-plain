@@ -28,6 +28,7 @@ const USAGE: &str = "usage: minikv <dir> put K V [ttl SECONDS]
        minikv <dir> del K
        minikv <dir> get K
        minikv <dir> scan
+       minikv <dir> count [PREFIX]   how many keys there are, or how many start with PREFIX
        minikv <dir> compact
        minikv <dir> backup FOLDER   makes FOLDER, a store with what is in this one now
        minikv <dir> repair      makes a damaged store work again, and keeps the damaged file
@@ -138,6 +139,8 @@ fn run(args: &[OsString]) -> Result<ExitCode, Failure> {
             }
             out.flush().map_err(output_failed)?;
         }
+        [b"count"] => count(dir, b"")?,
+        [b"count", prefix] => count(dir, prefix)?,
         [b"compact"] => {
             let seq = Writer::new(dir)?.compact()?;
             print(format!("ok {seq}\n").as_bytes())?;
@@ -196,6 +199,14 @@ fn parse_group(id: &[u8], addresses: &[u8]) -> Result<(usize, Vec<String>), Stri
 fn print(bytes: &[u8]) -> Result<(), Failure> {
     let mut out = io::stdout().lock();
     out.write_all(bytes).and_then(|()| out.flush()).map_err(output_failed)
+}
+
+fn count(dir: &Path, prefix: &[u8]) -> Result<(), Failure> {
+    let count = match journal::is_node(dir)? {
+        true => journal::read_stopped(dir)?.count(prefix),
+        false => store::count(dir, prefix)?,
+    };
+    print(format!("{count}\n").as_bytes())
 }
 
 fn write(dir: &Path, changes: &[Change]) -> Result<(), Failure> {
