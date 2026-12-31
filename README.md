@@ -11,14 +11,14 @@ minikv is a small program that stores values under names, on one computer or on 
 
 ## The four ways
 
-| | AI, at list price | Time | Weak spots left | Clean code, 1 to 5 | Code | Page |
+| | AI, at list price | Time | Weak spots left | Clean code, 1 to 5 | Code and timeline | Page |
 |---|---:|---:|---:|---:|---|---|
-| **Plain, this one** | $31.45 | 1 h 46 min | 44 points | 4.05 | [minikv-plain](https://github.com/radumarias/minikv-plain) | [timeline](https://claude.ai/artifact/Hb2oZk1xbA2sgMMWGqRCwu) |
-| Light | $62.85 | 3 h 26 min | 31.5 points | 3.62 | [minikv-light](https://github.com/radumarias/minikv-light) | [timeline](https://claude.ai/artifact/HaLpDxbo2Qz31rdLZ8ecGC) |
-| Light with lasting tests | $103.31 | 8 h 53 min | 19.5 points | 3.75 | [minikv-light-lasting-tests](https://github.com/radumarias/minikv-light-lasting-tests) | [timeline](https://claude.ai/artifact/QqQRTjbVGVTABUb6Y1iT5Q) |
-| Full method | $183.38 | 17 h 13 min | 35.5 points | 3.53 | [minikv-full](https://github.com/radumarias/minikv-full) | [timeline](https://claude.ai/artifact/9bV9phY1TaCnZrGiyK7ts3) |
+| **Plain, this one** | $31.45 | 1 h 46 min | 44 points | 4.05 | [minikv-plain](https://github.com/radumarias/minikv-plain), [timeline](https://github.com/radumarias/minikv-plain/blob/main/TIMELINE.md) | [page](https://claude.ai/artifact/Hb2oZk1xbA2sgMMWGqRCwu) |
+| Light | $62.85 | 3 h 26 min | 31.5 points | 3.62 | [minikv-light](https://github.com/radumarias/minikv-light), [timeline](https://github.com/radumarias/minikv-light/blob/main/TIMELINE.md) | [page](https://claude.ai/artifact/HaLpDxbo2Qz31rdLZ8ecGC) |
+| Light with lasting tests | $103.31 | 8 h 53 min | 19.5 points | 3.75 | [minikv-light-lasting-tests](https://github.com/radumarias/minikv-light-lasting-tests), [timeline](https://github.com/radumarias/minikv-light-lasting-tests/blob/main/TIMELINE.md) | [page](https://claude.ai/artifact/QqQRTjbVGVTABUb6Y1iT5Q) |
+| Full method | $183.38 | 17 h 13 min | 35.5 points | 3.53 | [minikv-full](https://github.com/radumarias/minikv-full), [timeline](https://github.com/radumarias/minikv-full/blob/main/TIMELINE.md) | [page](https://claude.ai/artifact/9bV9phY1TaCnZrGiyK7ts3) |
 
-A lower number of points is better. Each way was built once, so small differences say nothing. [The whole comparison](https://claude.ai/artifact/UhTD2yvjgFX9G8NkAQW9pH) has the details. The full method was developed in [machined](https://github.com/radumarias/machined). The pages and the comparison open for others only once their owner has shared them. The timelines are here for everybody.
+A lower number of points is better. Each way was built once, so small differences say nothing. [The whole comparison](https://claude.ai/artifact/UhTD2yvjgFX9G8NkAQW9pH) has the details. The full method was developed in [machined](https://github.com/radumarias/machined). The pages and the comparison open for others only once their owner has shared them. Everybody who can read the repos can read the timelines.
 
 ## Try it
 
