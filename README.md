@@ -1,4 +1,49 @@
-# minikv
+# minikv, built without a method
+
+One AI got each request, built it, and tested it as it thought best. Nobody asked questions first, and nobody looked at the code afterwards.
+
+minikv is a small program that stores values under names, on one computer or on several. It was built from nothing **four times, each time in another way of working**, and changed in the same way ten more times. It was the quickest and the cheapest way, and two judges who didn't know the ways liked its code best. It also has the most mistakes left.
+
+* **[The timeline](TIMELINE.md):** each request with its commits, what was found while it was built, and what got through.
+* **[The page](https://claude.ai/artifact/Hb2oZk1xbA2sgMMWGqRCwu)** shows the same with a moving diagram. Its source is in `docs/`.
+
+> **This is an example, not a program to use.** It has 28 known weak spots, some of which can lose data, and they were left in on purpose. An AI also played the person who asked, answered and approved. Nobody real reviewed this code.
+
+## The four ways
+
+| | AI, at list price | Time | Weak spots left | Clean code, 1 to 5 | Code | Page |
+|---|---:|---:|---:|---:|---|---|
+| **Plain, this one** | $31.45 | 1 h 46 min | 44 points | 4.05 | [minikv-plain](https://github.com/radumarias/minikv-plain) | [timeline](https://claude.ai/artifact/Hb2oZk1xbA2sgMMWGqRCwu) |
+| Light | $62.85 | 3 h 26 min | 31.5 points | 3.62 | [minikv-light](https://github.com/radumarias/minikv-light) | [timeline](https://claude.ai/artifact/HaLpDxbo2Qz31rdLZ8ecGC) |
+| Light with lasting tests | $103.31 | 8 h 53 min | 19.5 points | 3.75 | [minikv-light-lasting-tests](https://github.com/radumarias/minikv-light-lasting-tests) | [timeline](https://claude.ai/artifact/QqQRTjbVGVTABUb6Y1iT5Q) |
+| Full method | $183.38 | 17 h 13 min | 35.5 points | 3.53 | [minikv-full](https://github.com/radumarias/minikv-full) | [timeline](https://claude.ai/artifact/9bV9phY1TaCnZrGiyK7ts3) |
+
+A lower number of points is better. Each way was built once, so small differences say nothing. [The whole comparison](https://claude.ai/artifact/UhTD2yvjgFX9G8NkAQW9pH) has the details. The full method was developed in [machined](https://github.com/radumarias/machined). The pages and the comparison open for others only once their owner has shared them. The timelines are here for everybody.
+
+## Try it
+
+You need Linux and Rust.
+
+```
+cargo build --release
+target/release/minikv shop put milk 2     # ok 1
+target/release/minikv shop get milk       # 2
+```
+
+[INTERFACE.md](INTERFACE.md) has all commands. `scripts/check.sh` runs the checks.
+
+## What is where
+
+* `src/` is the program, `tests/` are its tests, and `issues/` holds the requests with what was chosen.
+* `AGENTS.md` is all that the agent was told about how to work.
+
+License: [Apache 2.0](LICENSE)
+
+---
+
+# How to use minikv
+
+This part is the README that the agent wrote.
 
 A small program that keeps keys and values on your disk, for your own scripts.
 
@@ -51,18 +96,18 @@ The store can also run [on several computers](#on-several-computers) that all ho
 
 `shop` is the folder of the store. It is made by the first write. `INTERFACE.md` lists all commands, sizes and exit codes.
 
-## Build
+### Build
 
 `cargo build --release` makes `target/release/minikv`. It needs Linux and Rust 1.89 or newer, and no other packages. `scripts/check.sh` runs the tests.
 
-## What you can count on
+### What you can count on
 
 * **`ok N` means it is on the disk.** It is printed after the disk has confirmed the write. If the program is killed or the power goes before that, the write may be there or not, but everything that got its `ok` is there.
 * **Damage is reported.** Each command checks the whole store before it answers. If something is not what was written, or the file is cut short or gone, you get a message, exit code 3 and no answer. A damaged store isn't changed either, until you ask for [`repair`](#if-a-store-is-damaged). It can't bring everything back, so keep a [copy](#a-copy-for-another-disk) of what matters.
 * **A `batch` is there as a whole or not at all**, whether it is refused, killed, or the power goes. Nobody sees half of it either, and keys with the same `ttl` in it end together.
 * **Several scripts can use one store at the same time.** Writes wait for each other for a moment. `scan` shows the store as it was when it started, and you can write to the store while you read its output. A `load` that waits for its next line holds up nobody.
 
-## Keys that end by themselves
+### Keys that end by themselves
 
 * The time starts when the value is written. A new `put` replaces the value and the time: without `ttl` it stays for good. What the key had before never comes back.
 * The time goes by the clock of your computer, also while the computer is off. If you set the clock forward, keys end earlier. If you set it back, they stay longer, and one that has just ended can be there again, unless the files were made small since.
@@ -70,7 +115,7 @@ The store can also run [on several computers](#on-several-computers) that all ho
 * In a line for `load`, only ` ttl` and a number at the very end count as a time. So a value that itself ends like that can't be stored with `load` without a time. Use `put` as a command for it.
 * `put a ttl 5` in `load` has no value in front of ` ttl 5`, so it stores the text `ttl 5`, for good. An empty value with a time has two spaces: `put a  ttl 5`.
 
-## A long list in parts
+### A long list in parts
 
 ```
 $ minikv shop scan limit 2
@@ -96,7 +141,7 @@ $ minikv shop scan after tea limit 2
 * **Each part shows the store as it is at that moment.** What others change between two parts can be seen or not, depending on where it is. For the whole list at one moment, take `scan` alone.
 * Each part reads the whole file, so take parts that aren't too small. Thousands of keys at once are fine.
 
-## Changes that belong together
+### Changes that belong together
 
 * `batch` takes the same lines as `load`, without `compact`. It reads until its input ends, and only then uses the store, so nobody waits for it meanwhile.
 * The lines count one after the other, so the last word on a key wins. Each line gets its own number, and `ok N` says the last one. An empty batch changes nothing and prints the number as it is.
@@ -104,7 +149,7 @@ $ minikv shop scan after tea limit 2
 * If the script that writes the lines stops early, `batch` can't know that more should have come. In bash, `set -o pipefail` doesn't help against that, so write the lines to a file first if the script can fail: `make-changes > lines && minikv shop batch < lines`.
 * A batch can have 100 MB. More is refused with exit code 2.
 
-## Only if nobody was faster
+### Only if nobody was faster
 
 * `swap K OLD NEW` compares and stores in one step, so nobody can come in between. If ten ask at the same moment, one hears `ok N`, and the others hear `no` with exit code 1.
 * To change a value that others change too, read it, work out the new one, and `swap`. After a `no`, start again:
@@ -120,7 +165,7 @@ $ minikv shop scan after tea limit 2
 * The new value stays for good, even if the old one had a `ttl`.
 * `load` and `batch` don't take `swap` lines.
 
-## A copy for another disk
+### A copy for another disk
 
 ```
 $ minikv shop backup /mnt/usb/monday
@@ -139,7 +184,7 @@ $ minikv /mnt/usb/monday get milk
 * The copy has the same access rights as the store, so nobody else can read it if they can't read that. It belongs to you. Some disks, like most USB sticks, don't know such rights.
 * To go back to a copy, move the old folder away and make a `backup` of the copy in its place: `mv shop shop.old && minikv /mnt/usb/monday backup shop`.
 
-## If a store is damaged
+### If a store is damaged
 
 ```
 $ minikv shop get milk
@@ -156,7 +201,7 @@ ok 6
 * It can be stopped at any time and started again. It needs room for a second file.
 * It isn't for the folder of a node. A node gets everything from the others, see [there](#on-several-computers).
 
-## On several computers
+### On several computers
 
 Three computers that all hold the same go on when one of them breaks. Start one node on each, with the same list everywhere. The number is the place of this computer in the list, counted from 0:
 
@@ -192,7 +237,7 @@ value 2
 * **There is no password and nothing is encrypted.** Use it only in a network of your own, and open the port to nobody else. If a name in the list means `127.0.0.1` on the computer itself, as on some systems, the others can't reach it. Then use numbers.
 * A node runs until you stop it, for example with Ctrl-C, and you can do that at any time. Messages go to stderr. If its disk fails or its file is damaged, it ends with exit code 3.
 
-## Good to know
+### Good to know
 
 * For many changes use `load`. It brings the lines that are already there to the disk together, so it is much faster than one `put` for each.
 * `load` stops at the first wrong line with exit code 2 and says which one it was. The lines before it count. A last line without a line break counts too.

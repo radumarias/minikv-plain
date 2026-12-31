@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>minikv, built without a method</title>
+<meta name="description" content="One AI got each request, built it, and tested it as it thought best. Nobody asked questions first, and nobody looked at the code afterwards.">
+<link rel="icon" href="data:,">
+<script>try { const t = localStorage.getItem('theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch {}</script>
+<link rel="stylesheet" href="vendor/mermaid-actions/mermaid-actions.css">
+<link rel="stylesheet" href="page.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the article</a>
+<header class="top">
+  <div class="wrap">
+    <a class="name" href="#main">minikv-plain</a>
+    <a href="https://github.com/radumarias/minikv-plain">Code on GitHub</a>
+    <label class="theme">Colors
+      <select id="theme"><option value="system">as the system</option><option value="light">light</option><option value="dark">dark</option></select>
+    </label>
+  </div>
+</header>
+
+<main id="main" class="wrap" tabindex="-1">
+<h1>minikv, built without a method</h1>
+<p class="lede">One AI got each request, built it, and tested it as it thought best. Nobody asked questions first, and nobody looked at the code afterwards.</p>
+<p>minikv is a small program that stores values under names, on one computer or on several. It was built from nothing four times, each time in another way of working, and changed in the same way ten more times. No version knew of the others. This page shows one of the four.</p>
+<ul class="ways" aria-label="The four ways">
+  <li><strong>Plain</strong></li>
+  <li><a href="https://claude.ai/artifact/HaLpDxbo2Qz31rdLZ8ecGC">Light</a></li>
+  <li><a href="https://claude.ai/artifact/QqQRTjbVGVTABUb6Y1iT5Q">Light with lasting tests</a></li>
+  <li><a href="https://claude.ai/artifact/9bV9phY1TaCnZrGiyK7ts3">Full method</a></li>
+</ul>
+<p>It was the quickest and the cheapest way, and two judges who didn't know the ways liked its code best. It also has the most mistakes left.</p>
+
+<aside class="notice" aria-labelledby="played">
+  <h2 id="played">An AI played the person, and the mistakes are still in it</h2>
+  <p>Nobody real wrote the requests, the answers or the approvals. An AI played the user, from a page with fixed wishes, so that all four ways got the same.</p>
+  <p>This program is an example. The mistakes that got through were left in on purpose, so please don't keep real data in it.</p>
+</aside>
+
+<nav class="contents" aria-label="On this page">
+  <h2>On this page</h2>
+  <ol>
+    <li><a href="#way">How it was built</a></li>
+    <li><a href="#timeline">The timeline</a></li>
+    <li><a href="#got-through">What is still wrong in it</a></li>
+    <li><a href="#cost">What it cost</a></li>
+    <li><a href="#compared">Beside the other three</a></li>
+    <li><a href="#limits">What this doesn't show</a></li>
+    <li><a href="#try">How to try it</a></li>
+  </ol>
+</nav>
+<noscript><p class="notice">This page needs JavaScript for the timeline, the tables and the diagram. The same facts are in <a href="https://github.com/radumarias/minikv-plain/blob/main/TIMELINE.md">TIMELINE.md</a>.</p></noscript>
+<p class="notice" id="not-running" hidden>The timeline, the tables and the diagram are missing, because the script of this page didn't run. Browsers refuse it when the page is opened as a file from the disk. Run <code>docs/bundle-page.py</code> and open the file that it makes, or read <a href="https://github.com/radumarias/minikv-plain/blob/main/TIMELINE.md">TIMELINE.md</a>.</p>
+<script>addEventListener('load', () => { if (!document.documentElement.dataset.ready) document.getElementById('not-running').hidden = false; });</script>
+
+<section id="way" aria-labelledby="h-way">
+  <h2 id="h-way">How it was built</h2>
+  <ol class="steps">
+    <li>The project has a page with a few rules for the agent: use Rust, make small commits, keep the checks green.</li>
+    <li>The agent gets the request and works alone until it says that it is finished.</li>
+  </ol>
+  <p>The diagram follows one real request, number 5, from the start to the end.</p>
+  <figure class="diagram" data-diagram="method" aria-label="How each change was built, with the fifth request as the example"></figure>
+</section>
+
+<section id="timeline" aria-labelledby="h-timeline">
+  <h2 id="h-timeline">The timeline</h2>
+  <p id="timeline-intro"></p>
+  <p>Open a request to see what was found, what got through, and its commits. F1, F2 and so on were found and changed while the program was built. W1, W2 and so on are the weak spots that are still in it. None of them was planted.</p>
+  <div class="filter" role="group" aria-label="Show what was found or what got through" id="filter"></div>
+  <p class="filter-state"><span id="filter-state" role="status"></span> <button type="button" class="plain" id="open-all">Open all requests</button></p>
+  <ol class="phases" id="phases"></ol>
+  <h3>What found the mistakes while it was built</h3>
+  <ul class="finders" id="finders"></ul>
+</section>
+
+<section id="got-through" aria-labelledby="h-weak">
+  <h2 id="h-weak">What is still wrong in it</h2>
+  <p id="weak-intro"></p>
+  <p>They were found after each step of the experiment, by checks that had been locked away before, by an agent that attacked the program without knowing which way had made it, and by reading the records. Each one was repeated before it counted. The builders were never told.</p>
+  <div class="scroll" role="region" tabindex="0" aria-label="All weak spots, scrolls sideways" id="weak"></div>
+</section>
+
+<section id="cost" aria-labelledby="h-cost">
+  <h2 id="h-cost">What it cost</h2>
+  <p>The requests came in five steps. Cost and time are measured for each step. The cost is what the AI's work costs at list price. Waiting for the user isn't counted, and neither is the AI that played the user.</p>
+  <div class="scroll" role="region" tabindex="0" aria-label="Cost and time of each step, scrolls sideways" id="steps"></div>
+</section>
+
+<section id="compared" aria-labelledby="h-compared">
+  <h2 id="h-compared">Beside the other three</h2>
+  <div class="scroll" role="region" tabindex="0" aria-label="The four ways side by side, scrolls sideways" id="compare"></div>
+  <p>The whole comparison is in <a href="https://claude.ai/artifact/UhTD2yvjgFX9G8NkAQW9pH">a document of its own</a>. The project where the full method was developed is <a href="https://github.com/radumarias/machined">machined</a>, with <a href="https://claude.ai/artifact/BrgrGFYsQ2i8hYwgkyFxRx">a page like this one</a>.</p>
+</section>
+
+<section id="limits" aria-labelledby="h-limits">
+  <h2 id="h-limits">What this doesn't show</h2>
+  <ul>
+    <li><strong>Each way was built once.</strong> A few points or a few tenths between two of them say nothing. A second run could give another order.</li>
+    <li><strong>The same kind of AI had every role.</strong> It wrote the programs, attacked them, judged the code and played the user. It can miss the same things everywhere.</li>
+    <li><strong>One role knew the ways.</strong> The attacker and the judges didn't know which way had made what. The one that sorted the mistakes and gave the points did.</li>
+    <li><strong>Some mistakes were only simulated.</strong> No real computer lost its power. Where it says "simulated", a simulated disk showed the mistake.</li>
+    <li><strong>The list isn't complete.</strong> It holds what was found. There can be more.</li>
+  </ul>
+</section>
+
+<section id="try" aria-labelledby="h-try">
+  <h2 id="h-try">How to try it</h2>
+  <p>You need Linux and Rust. <a href="https://github.com/radumarias/minikv-plain/blob/main/INTERFACE.md">INTERFACE.md</a> has all commands.</p>
+  <pre tabindex="0"><code>git clone https://github.com/radumarias/minikv-plain
+cd minikv-plain
+cargo build --release
+target/release/minikv shop put milk 2
+target/release/minikv shop get milk</code></pre>
+  <p>To see how the program was before a request, open that request in the timeline and follow a commit.</p>
+</section>
+</main>
+<footer class="wrap">
+  <p>All numbers come from <a href="https://github.com/radumarias/minikv-plain/blob/main/docs/data.js">one data file</a>. The same facts as text are in <a href="https://github.com/radumarias/minikv-plain/blob/main/TIMELINE.md">TIMELINE.md</a>. The diagram uses <a href="https://github.com/xoriors/experimental/tree/main/mermaid-actions">mermaid-actions</a> and <a href="https://pele.run">Pele</a>.</p>
+</footer>
+<script src="data.js"></script>
+<script type="module" src="page.js"></script>
+</body>
+</html>
