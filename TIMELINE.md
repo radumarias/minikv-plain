@@ -39,6 +39,19 @@ flowchart TB
 
 Orange is the person, played by an AI, blue is the coding agent, gray is automatic.
 
+## Which model and effort
+
+| Who | What it did | Sessions | Model | Effort |
+|---|---|---|---|---|
+| Coding agent | built and tested everything | 5, one for each step | the same in all sessions | high |
+| The person, played by an AI | handed over the requests, for all four ways | 5, one for each step | the same in all sessions | high |
+| Leading session | ran the final checks, repeated and sorted the mistakes, gave the points, wrote this page | 1 | the same in all sessions | high |
+| Its helpers | wrote the final checks, attacked the programs, judged the code (two judges), read the records | started inside the leading session | not recorded | not recorded |
+
+This comes from the record of each session, read on December 31, 2026. All of them were started with one and the same model and are still set to it, and all are set to high effort. The single messages don't say which effort they had. The name of the model isn't given here.
+
+Helpers are agents that the leading session started inside itself. Their own records name neither a model nor an effort, so it says "not recorded".
+
 ## The requests, one after the other
 
 49 commits on December 29 and 30, 2026, times in UTC. 4 mistakes were found while it was built (F). 28 weak spots got through (W). None of them was planted. The points say how bad a weak spot is: 10 for data that is lost without a word, 6 for a wrong answer, 3 for being stuck, 1 for an annoyance, and half or less when it needs a rare moment.
@@ -48,6 +61,8 @@ Orange is the person, played by an AI, blue is the coding agent, gray is automat
 Keep keys and values on the disk: put, get, delete, list and load, with `ok` only when the data is safe. [The request in full](issues/0001-store.md).
 
 From 22:59 to 23:00, [all changes at once](https://github.com/radumarias/minikv-plain/compare/7dea4c2...2835f82).
+
+**Model and effort:** coding agent and played person: the same model, high effort.
 
 Nothing had to be fixed in the program before it was finished.
 
@@ -76,6 +91,8 @@ A key can get a time in seconds. After that it is gone by itself. [The request i
 
 From 00:28 to 00:29, [all changes at once](https://github.com/radumarias/minikv-plain/compare/2835f82...926c174).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 It chose five defaults by itself and wrote them down.
 
 <details><summary>3 commits</summary>
@@ -92,6 +109,8 @@ It chose five defaults by itself and wrote them down.
 
 From 00:30 to 00:32, [all changes at once](https://github.com/radumarias/minikv-plain/compare/926c174...84b98d2).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 It only made one of its tests faster.
 
 <details><summary>3 commits</summary>
@@ -107,6 +126,8 @@ It only made one of its tests faster.
 The program makes its files small by itself. [The request in full](issues/0004-tidy.md).
 
 From 00:34 to 00:41, [all changes at once](https://github.com/radumarias/minikv-plain/compare/84b98d2...aeb0d94).
+
+**Model and effort:** coding agent and played person: the same model, high effort.
 
 **Found while building**
 
@@ -134,6 +155,8 @@ From 00:34 to 00:41, [all changes at once](https://github.com/radumarias/minikv-
 Three or more computers, called nodes, hold the same data and go on when one of them breaks. [The request in full](issues/0005-nodes.md).
 
 From 04:17 to 04:45, [all changes at once](https://github.com/radumarias/minikv-plain/compare/aeb0d94...332b4f1).
+
+**Model and effort:** coding agent and played person: the same model, high effort.
 
 **Found while building**
 
@@ -164,6 +187,8 @@ Change a value only if nobody was faster. Among many who try, one wins. [The req
 
 From 09:09 to 09:22, [all changes at once](https://github.com/radumarias/minikv-plain/compare/332b4f1...7fcda02).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 **Found while building**
 
 * **F3, A red check was overlooked.** The first version was handed over as finished while one test was red. Two tests had tried to use the same port. The program itself was right. Found by its own tests, changed in [`9e60115`](https://github.com/radumarias/minikv-plain/commit/9e60115).
@@ -190,6 +215,8 @@ All nodes agree on when a key has ended, also when their clocks don't. [The requ
 
 From 09:25 to 09:37, [all changes at once](https://github.com/radumarias/minikv-plain/compare/7fcda02...385e917).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 **Found while building**
 
 * **F4, `get` still showed a key that had ended.** The entry that ends the key was on its way, and `get` gave the old value for a moment. Found by its own long simulation, changed in [`b6a3ef0`](https://github.com/radumarias/minikv-plain/commit/b6a3ef0).
@@ -214,6 +241,8 @@ From 09:25 to 09:37, [all changes at once](https://github.com/radumarias/minikv-
 Bring back a damaged store up to the first damage, and say what is lost. [The request in full](issues/0008-repair.md).
 
 From 14:01 to 14:07, [all changes at once](https://github.com/radumarias/minikv-plain/compare/385e917...7a81cf9).
+
+**Model and effort:** coding agent and played person: the same model, high effort.
 
 Two of its own tests expected the wrong thing. The program was right.
 
@@ -240,6 +269,8 @@ Make a whole copy of a store in a new folder, or none. [The request in full](iss
 
 From 14:08 to 14:10, [all changes at once](https://github.com/radumarias/minikv-plain/compare/7a81cf9...a7b5688).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 Its tests killed the copying, filled the disk and ran four copies at once. They found nothing.
 
 **Got through, and still in it**
@@ -263,6 +294,8 @@ Say how many keys there are, all of them or those that start alike. [The request
 
 From 14:11 to 14:12, [all changes at once](https://github.com/radumarias/minikv-plain/compare/a7b5688...0447ac1).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 It took a little more than a minute.
 
 <details><summary>4 commits</summary>
@@ -280,6 +313,8 @@ Read a long list piece by piece. [The request in full](issues/0011-page.md).
 
 From 14:12 to 14:13, [all changes at once](https://github.com/radumarias/minikv-plain/compare/0447ac1...1a01569).
 
+**Model and effort:** coding agent and played person: the same model, high effort.
+
 It took less than two minutes.
 
 <details><summary>4 commits</summary>
@@ -295,19 +330,19 @@ It took less than two minutes.
 
 Cost and time are measured for each step. The cost is at list price. Waiting for the user isn't counted, and neither is the AI that played the user.
 
-| Step | AI | Time the AI worked | Tests and checks | From request to finished | New weak spots | Clean code | Lines of program / tests |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **1. The store:** put, get, delete, scan, load and compact on one computer | $3.34 | 6 min | 1 min | 7 min | 10 points | 3.88 | 719 / 625 |
-| **2. Three changes:** keys that end by themselves, many writes at once or none, and files that stay small | $5.55 | 10 min | 6 min | 15 min | 5 points | 3.96 | 974 / 1,121 |
-| **3. Several computers:** three or more nodes with the same data, which go on when one breaks | $8.53 | 20 min | 15 min | 35 min | 8.5 points | 4.08 | 3,013 / 2,588 |
-| **4. Two changes:** change a value only if nobody was faster, and keys that end on all nodes | $7.96 | 14 min | 17 min | 31 min | 5 points | 4.21 | 3,463 / 3,267 |
-| **5. Four changes:** repair a damaged store, make a copy, count, and read a long list in parts | $6.07 | 11 min | 7 min | 18 min | 15.5 points | 4.12 | 3,875 / 4,049 |
-| **All together** | **$31.45** | 62 min | 45 min | **1 h 46 min** | **44 points** | 4.05 | |
+| Step | Model and effort | AI | Time the AI worked | Tests and checks | From request to finished | New weak spots | Clean code | Lines of program / tests |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **1. The store:** put, get, delete, scan, load and compact on one computer | the same, high | $3.34 | 6 min | 1 min | 7 min | 10 points | 3.88 | 719 / 625 |
+| **2. Three changes:** keys that end by themselves, many writes at once or none, and files that stay small | the same, high | $5.55 | 10 min | 6 min | 15 min | 5 points | 3.96 | 974 / 1,121 |
+| **3. Several computers:** three or more nodes with the same data, which go on when one breaks | the same, high | $8.53 | 20 min | 15 min | 35 min | 8.5 points | 4.08 | 3,013 / 2,588 |
+| **4. Two changes:** change a value only if nobody was faster, and keys that end on all nodes | the same, high | $7.96 | 14 min | 17 min | 31 min | 5 points | 4.21 | 3,463 / 3,267 |
+| **5. Four changes:** repair a damaged store, make a copy, count, and read a long list in parts | the same, high | $6.07 | 11 min | 7 min | 18 min | 15.5 points | 4.12 | 3,875 / 4,049 |
+| **All together** | | **$31.45** | 62 min | 45 min | **1 h 46 min** | **44 points** | 4.05 | |
 
 ## What this doesn't show
 
 * Each way was built once. A few points or a few tenths between two of them say nothing.
-* The same kind of AI had every role. It wrote the programs, attacked them, judged the code and played the user.
+* One and the same model, at high effort, built, reviewed, played the user and sorted the mistakes. It can miss the same things everywhere. For the attacker and the judges neither is recorded.
 * The attacker and the judges didn't know which way had made what. The one that sorted the mistakes and gave the points did.
 * Where it says "simulated", a simulated disk showed the mistake. No real computer lost its power.
 * The list holds what was found. There can be more.

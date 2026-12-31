@@ -77,6 +77,7 @@ function timeline() {
       h('div', { class: 'body' },
         h('p', {}, rich(r.what), ' ', h('a', { href: `${REPO}/blob/main/issues/${r.issue}` }, 'The request in full'),
           r.links.flatMap(([name, path]) => [', ', h('a', { href: `${REPO}/blob/main/${path}` }, name)]), '.'),
+        h('p', {}, h('strong', {}, 'Model and effort: '), D.setup.line, '.'),
         r.note && h('p', {}, rich(r.note)),
         r.found.length > 0 && h('div', { 'data-list': 'found' }, h('h4', { class: 'group' }, 'Found while building'), h('ul', { class: 'findings' }, r.found.map(foundItem))),
         r.missed.length > 0 && h('div', { 'data-list': 'missed' }, h('h4', { class: 'group' }, 'Got through, and still in it'), h('ul', { class: 'findings' }, r.missed.map(missedItem))),
@@ -145,16 +146,21 @@ function weak() {
     worst.map(m => [count(m.points), [h('a', { href: `#${m.id}` }, m.id), ' ', rich(m.title)], D.requests.find(r => r.missed.includes(m)).title])));
 }
 
+function setup() {
+  $('setup').append(table(['Who', 'What it did', 'Sessions', 'Model', 'Effort'], D.setup.rows));
+}
+
 function costs() {
   const { ways, steps } = D.four, here = D.i;
   const mine = key => steps.map(s => s[key][here]);
-  $('steps').append(table(['Step', ...['AI, at list price', 'Time the AI worked', 'Tests and checks', 'From request to finished', 'New weak spots', 'Clean code, 1 to 5', 'Lines of program / tests'].map(name => ({ name, num: true }))],
-    [...steps.map((s, k) => [[h('strong', {}, `Step ${k + 1}: ${s.title}`), h('br'), s.what], dollars(s.dollars[here]), hours(s.ai_minutes[here]), hours(s.check_minutes[here]), hours(s.whole_minutes[here]), points(s.weighted[here]), s.clean[here].toFixed(2), `${count(s.product[here])} / ${count(s.tests[here])}`]),
-      [h('strong', {}, 'All together'), dollars(sum(mine('dollars'))), hours(sum(mine('ai_minutes'))), hours(sum(mine('check_minutes'))), hours(sum(mine('whole_minutes'))), points(sum(mine('weighted'))), `${(sum(mine('clean')) / steps.length).toFixed(2)} on average`, '']], 'costs'));
+  $('steps').append(table(['Step', 'Model and effort', ...['AI, at list price', 'Time the AI worked', 'Tests and checks', 'From request to finished', 'New weak spots', 'Clean code, 1 to 5', 'Lines of program / tests'].map(name => ({ name, num: true }))],
+    [...steps.map((s, k) => [[h('strong', {}, `Step ${k + 1}: ${s.title}`), h('br'), s.what], D.setup.same, dollars(s.dollars[here]), hours(s.ai_minutes[here]), hours(s.check_minutes[here]), hours(s.whole_minutes[here]), points(s.weighted[here]), s.clean[here].toFixed(2), `${count(s.product[here])} / ${count(s.tests[here])}`]),
+      [h('strong', {}, 'All together'), '', dollars(sum(mine('dollars'))), hours(sum(mine('ai_minutes'))), hours(sum(mine('check_minutes'))), hours(sum(mine('whole_minutes'))), points(sum(mine('weighted'))), `${(sum(mine('clean')) / steps.length).toFixed(2)} on average`, '']], 'costs'));
 
   const total = key => ways.map((_, i) => sum(steps.map(s => s[key][i])));
   const bars = (values, text) => values.map((v, i) => [text(v), h('span', { class: `bar role-${i === here ? 'person' : 'coder'}`, style: `width:${(100 * v / Math.max(...values)).toFixed(1)}%`, 'aria-hidden': 'true' })]);
   $('compare').append(table(['', ...ways.map((w, i) => ({ name: i === here ? `${w}, this one` : h('a', { href: D.others[i].page }, w), num: true, here: i === here }))], [
+    ['Model and effort', ...ways.map(() => D.setup.same)],
     ['AI, at list price', ...bars(total('dollars'), dollars)],
     ['From the requests to the finished versions', ...bars(total('whole_minutes'), hours)],
     ['Weak spots left, in points', ...bars(total('weighted'), count)],
@@ -348,6 +354,7 @@ theme.onchange = () => {
   try { localStorage.setItem('theme', theme.value); } catch { /* the choice lasts until the page is closed */ }
 };
 timeline();
+setup();
 weak();
 costs();
 diagrams();
